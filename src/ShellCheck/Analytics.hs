@@ -2557,6 +2557,11 @@ prop_checkUnused54 = verifyNotTree checkUnusedAssignments "#!/usr/bin/env bats\n
 prop_checkUnused55 = verifyTree checkUnusedAssignments "run=1"
 prop_checkUnused56 = verifyNotTree checkUnusedAssignments "run foo bar"
 prop_checkUnused57 = verifyTree checkUnusedAssignments "#!/usr/bin/env bats\n@test 'foo' { output=$(true); }"
+prop_checkUnused58 = verifyNotTree checkUnusedAssignments "f() { local -n out=\"$1\"; out=1; }"
+prop_checkUnused59 = verifyNotTree checkUnusedAssignments "declare -n out=\"$1\"; out=1"
+prop_checkUnused60 = verifyNotTree checkUnusedAssignments "typeset -n out=\"$1\"; out=1"
+prop_checkUnused61 = verifyNotTree checkUnusedAssignments "f() { local -n out; out=1; }"
+prop_checkUnused62 = verifyNotTree checkUnusedAssignments "f() { local -n dirs_ref=\"$1\"; mapfile -t dirs_ref < <(true); }"
 
 checkUnusedAssignments params t = execWriter (mapM_ warnFor unused)
   where

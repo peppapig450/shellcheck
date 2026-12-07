@@ -615,7 +615,7 @@ getBatsRunVariables args =
     opts = takeWhile (\s -> s == "!" || (s /= "--" && "-" `isPrefixOf` s)) $
         map (fromMaybe "" . getLiteralString) args
 
--- Consider 'export/declare -x' a reference, since it makes the var available
+-- Consider 'export/declare -x' and namerefs ('-n') a reference, since they make the var available externally
 getReferencedVariableCommand base@(T_SimpleCommand _ _ (T_NormalWord _ (T_Literal _ x:_):rest)) =
     case x of
         "declare" -> forDeclare
@@ -624,7 +624,7 @@ getReferencedVariableCommand base@(T_SimpleCommand _ _ (T_NormalWord _ (T_Litera
         "export" -> if "f" `elem` flags
             then []
             else concatMap getReference rest
-        "local" -> if "x" `elem` flags
+        "local" -> if any (`elem` flags) ["x", "n"]
             then concatMap getReference rest
             else []
         "trap" ->
@@ -636,7 +636,7 @@ getReferencedVariableCommand base@(T_SimpleCommand _ _ (T_NormalWord _ (T_Litera
   where
     forDeclare =
             if
-                any (`elem` flags) ["x", "p"] &&
+                any (`elem` flags) ["x", "p", "n"] &&
                     (not $ any (`elem` flags) ["f", "F"])
             then concatMap getReference rest
             else []
