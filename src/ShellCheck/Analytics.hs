@@ -1015,12 +1015,60 @@ prop_checkArrayWithoutIndex9 = verifyTree checkArrayWithoutIndex "read -r -a arr
 prop_checkArrayWithoutIndex10 = verifyTree checkArrayWithoutIndex "read -ra arr <<< 'foo bar'; echo \"$arr\""
 prop_checkArrayWithoutIndex11 = verifyNotTree checkArrayWithoutIndex "read -rpfoobar r; r=42"
 prop_checkArrayWithoutIndex12 = verifyNotTree checkArrayWithoutIndex "#!/bin/sh\nPIPESTATUS=foo"
+prop_checkArrayWithoutIndex13 = verifyNotTree checkArrayWithoutIndex "f() { local -n ref=\"$1\"; ref+=(a); }; g() { local -n ref=\"$1\"; echo \"${ref[@]}\"; }"
+prop_checkArrayWithoutIndex14 = verifyNotTree checkArrayWithoutIndex "f() { local -n ref=\"$1\"; ref+=(a); }; g() { local -n ref=\"$1\"; echo \"$ref\"; }"
+prop_checkArrayWithoutIndex15 = verifyNotTree checkArrayWithoutIndex "f() { declare -n ref=\"$1\"; ref+=(a); }; g() { declare -n ref=\"$1\"; echo \"${ref[@]}\"; }"
+prop_checkArrayWithoutIndex16 = verifyNotTree checkArrayWithoutIndex "f() { typeset -n ref=\"$1\"; ref+=(a); }; g() { typeset -n ref=\"$1\"; echo \"${ref[@]}\"; }"
+prop_checkArrayWithoutIndex17 = verifyTree checkArrayWithoutIndex "ref=(a b)\nf() { local -n ref=target; }\nf\nprintf '%s\\n' \"$ref\""
+prop_checkArrayWithoutIndex18 = verifyTree checkArrayWithoutIndex "ref=(a b)\nf() { local -n ref=target; }\nf\nref+=c"
+prop_checkArrayWithoutIndex19 = verifyTree checkArrayWithoutIndex "declare -n ref=arr\nref=(a b)\ndeclare -n ref=arr\nprintf '%s\\n' \"$ref\""
+prop_checkArrayWithoutIndex20 = verifyTree checkArrayWithoutIndex "f() { declare -n ref=arr; ref=(a b); declare -n ref=arr; printf '%s\\n' \"$ref\"; }"
+prop_checkArrayWithoutIndex21 = verifyTree checkArrayWithoutIndex "f() { arr=(a b); }; f; echo \"$arr\""
 checkArrayWithoutIndex params _ =
-    doVariableFlowAnalysis readF writeF defaultSet (variableFlow params)
+    evalState (foldM step [] (variableFlow params)) (defaultSet, [])
   where
     defaultSet = S.fromList $ if shellType params == Bash then arrayVariables else []
+
+    step acc item = do
+        comments <- handleFlow item
+        return $ comments ++ acc
+
+    handleFlow (StackScope FunctionScope) = do
+        modify (\(s, fs) -> (s, Just Map.empty : fs))
+        return []
+    handleFlow (StackScope (SubshellScope _)) = do
+        modify (\(s, fs) -> (s, Nothing : fs))
+        return []
+    handleFlow StackScopeEnd = do
+        modify restoreScope
+        return []
+    handleFlow (Reference (base, token, name)) =
+        readF base token name
+    handleFlow (Assignment (base, expr, name, dataType)) = do
+        when (isLocalDeclaration base) $ modify (shadowLocal name)
+        writeF base expr name dataType
+    handleFlow _ = return []
+
+    restoreScope (s, Just saved : fs) =
+        let s' = Map.foldrWithKey (\k wasArray acc -> if wasArray then S.insert k acc else S.delete k acc) s saved
+        in (s', fs)
+    restoreScope (s, Nothing : fs) = (s, fs)
+    restoreScope st = st
+
+    shadowLocal name (s, fs) =
+        case insertInNearestFunction fs of
+            Nothing -> (s, fs)
+            Just fs' -> (S.delete name s, fs')
+      where
+        insertInNearestFunction [] = Nothing
+        insertInNearestFunction (Just saved : rest)
+            | Map.member name saved = Nothing
+            | otherwise = Just (Just (Map.insert name (S.member name s) saved) : rest)
+        insertInNearestFunction (Nothing : rest) =
+            (Nothing :) <$> insertInNearestFunction rest
+
     readF _ (T_DollarBraced id _ token) _ = do
-        s <- get
+        s <- gets fst
         return . maybeToList $ do
             name <- getLiteralString token
             guard $ S.member name s
@@ -1028,26 +1076,41 @@ checkArrayWithoutIndex params _ =
                     "Expanding an array without an index only gives the first element."
     readF _ _ _ = return []
 
-    writeF _ (T_Assignment id mode name [] _) _ (DataString _) = do
-        isArray <- gets (S.member name)
-        return $ if not isArray then [] else
-            case mode of
-                Assign -> [makeComment WarningC id 2178 "Variable was used as an array but is now assigned a string."]
-                Append -> [makeComment WarningC id 2179 "Use array+=(\"item\") to append items to an array."]
+    writeF base (T_Assignment id mode name [] _) _ (DataString _)
+        | isNamerefDeclaration base = return []
+        | otherwise = do
+            isArray <- gets (S.member name . fst)
+            return $ if not isArray then [] else
+                case mode of
+                    Assign -> [makeComment WarningC id 2178 "Variable was used as an array but is now assigned a string."]
+                    Append -> [makeComment WarningC id 2179 "Use array+=(\"item\") to append items to an array."]
 
     writeF _ t name (DataArray _) = do
-        modify (S.insert name)
+        modify (\(s, fs) -> (S.insert name s, fs))
         return []
     writeF _ expr name _ = do
         if isIndexed expr
-          then modify (S.insert name)
-          else modify (S.delete name)
+          then modify (\(s, fs) -> (S.insert name s, fs))
+          else modify (\(s, fs) -> (S.delete name s, fs))
         return []
 
     isIndexed expr =
         case expr of
             T_Assignment _ _ _ (_:_) _ -> True
             _ -> False
+
+    isNamerefDeclaration base@(T_SimpleCommand _ _ (cmd:_)) =
+        getLiteralString cmd `elem` [Just "declare", Just "typeset", Just "local"]
+            && base `hasFlag` "n"
+    isNamerefDeclaration _ = False
+
+    isLocalDeclaration base@(T_SimpleCommand _ _ (cmd:_)) =
+        case getLiteralString cmd of
+            Just "local" -> True
+            Just "declare" -> not (base `hasFlag` "g")
+            Just "typeset" -> not (base `hasFlag` "g")
+            _ -> False
+    isLocalDeclaration _ = False
 
 prop_checkStderrRedirect = verify checkStderrRedirect "test 2>&1 > cow"
 prop_checkStderrRedirect2 = verifyNot checkStderrRedirect "test > cow 2>&1"
