@@ -61,6 +61,8 @@ module ShellCheck.CFGAnalysis (
     ,variableMayBeDeclaredInteger
     ,variableMayBeAssignedInteger
     ,variableMustBeDeclaredReadonly
+    ,variableMayBeArray
+    ,variableMayBeNameref
     ,ShellCheck.CFGAnalysis.runTests -- STRIP
     ) where
 
@@ -81,6 +83,7 @@ import qualified Data.Set as S
 import qualified ShellCheck.Data as Data
 import ShellCheck.AST
 import ShellCheck.CFG
+import ShellCheck.Interface (Shell (..))
 import ShellCheck.Prelude
 
 import Test.QuickCheck
@@ -173,6 +176,12 @@ variableMayBeDeclaredInteger state var = variableMayHaveState state var CFVPInte
 -- See if every execution path declares the variable readonly (readonly, declare -r).
 variableMustBeDeclaredReadonly state var = variableMustHaveState state var CFVPReadonly
 
+-- See if any execution path marks the variable as an array.
+variableMayBeArray state var = variableMayHaveState state var CFVPArray
+
+-- See if any execution path marks the variable as a nameref.
+variableMayBeNameref state var = variableMayHaveState state var CFVPNameref
+
 -- See if any execution path suggests the variable may contain an integer value
 variableMayBeAssignedInteger state var = do
     value <- M.lookup var $ variablesInScope state
@@ -206,15 +215,21 @@ unreachableState = modified newInternalState {
 }
 
 -- The default state we assume we get from the environment
-createEnvironmentState :: InternalState
-createEnvironmentState = do
+createEnvironmentState :: CFGParameters -> InternalState
+createEnvironmentState params = do
     foldl' (flip ($)) newInternalState $ concat [
         addVars Data.internalVariables unknownVariableState,
         addVars Data.variablesWithoutSpaces spacelessVariableState,
-        addVars Data.specialIntegerVariables integerVariableState
+        addVars Data.specialIntegerVariables integerVariableState,
+        if cfShellType params == Bash
+            then map insertGlobalWithArray Data.arrayVariables
+            else []
         ]
   where
     addVars names val = map (\name -> insertGlobal name val) names
+    insertGlobalWithArray name state =
+        let existing = fromMaybe unknownVariableState $ vmLookup name (sGlobalValues state)
+        in insertGlobal name (addProperties (S.singleton CFVPArray) existing) state
     spacelessVariableState = unknownVariableState {
         variableValue = VariableValue {
             literalValue = Nothing,
@@ -695,25 +710,29 @@ writeLocal ctx name val = do
 writePrefix ctx name val = do
     modifySTRef (cOutput ctx) $ insertPrefix name val
 
-updateVariableValue ctx name val = do
+addPropsIfArray CFValueArray props = S.map (S.insert CFVPArray) props
+addPropsIfArray _ props = props
+
+updateVariableValue ctx name cfVal val = do
     (props, scope) <- readVariablePropertiesWithScope ctx name
+    let props' = addPropsIfArray cfVal props
     let f = case scope of
                 GlobalScope -> writeGlobal
                 LocalScope -> writeLocal
                 PrefixScope -> writeLocal -- Updates become local
-    f ctx name $ VariableState { variableValue = val, variableProperties = props }
+    f ctx name $ VariableState { variableValue = val, variableProperties = props' }
 
-updateGlobalValue ctx name val = do
+updateGlobalValue ctx name cfVal val = do
     props <- readGlobalProperties ctx name
-    writeGlobal ctx name VariableState { variableValue = val, variableProperties = props }
+    writeGlobal ctx name VariableState { variableValue = val, variableProperties = addPropsIfArray cfVal props }
 
-updateLocalValue ctx name val = do
+updateLocalValue ctx name cfVal val = do
     props <- readLocalProperties ctx name
-    writeLocal ctx name VariableState { variableValue = val, variableProperties = props }
+    writeLocal ctx name VariableState { variableValue = val, variableProperties = addPropsIfArray cfVal props }
 
-updatePrefixValue ctx name val = do
+updatePrefixValue ctx name cfVal val = do
     -- Prefix variables don't inherit properties
-    writePrefix ctx name VariableState { variableValue = val, variableProperties = defaultProperties }
+    writePrefix ctx name VariableState { variableValue = val, variableProperties = addPropsIfArray cfVal defaultProperties }
 
 
 -- Look up a variable value, and also return its scope
@@ -747,8 +766,45 @@ getVariableWithScope s name =
 undefineFunction ctx name =
     writeFunction ctx name $ FunctionUnknown
 
-undefineVariable ctx name =
-    writeVariable ctx name $ unsetVariableState
+-- Plain `unset var` on a nameref unsets the target, leaving `var` as a nameref.
+undefineVariable ctx name = do
+    (props, scope) <- readVariablePropertiesWithScope ctx name
+    let namerefProps = S.map (\p -> if CFVPNameref `S.member` p then S.singleton CFVPNameref else S.empty) props
+    let val = unsetVariableState { variableProperties = namerefProps }
+    case scope of
+        GlobalScope -> writeGlobal ctx name val
+        LocalScope -> writeLocal ctx name val
+        PrefixScope -> writeLocal ctx name val
+
+-- `unset -n var` destroys the nameref variable itself.
+undefineNameref ctx name =
+    writeVariable ctx name unsetVariableState
+
+-- Check if `name` is already declared local in the current function (stopping at the function boundary).
+hasLocalInCurrentFunction :: forall s. Ctx s -> String -> ST s Bool
+hasLocalInCurrentFunction ctx name = do
+    top <- readSTRef $ cInput ctx
+    if hasLocal top
+        then return True
+        else go (cStack ctx)
+  where
+    hasLocal s = isJust (vmLookup name $ sLocalValues s) || isJust (vmLookup name $ sPrefixValues s)
+    go [] = return False
+    go (s:_) | isFunctionCall s = return False
+    go (s:rest) =
+        case vmLookup name (sLocalValues $ stackState s) `mplus` vmLookup name (sPrefixValues $ stackState s) of
+            Just v -> do
+                modifySTRef (dependencies s) $ S.insert $ DepState LocalScope name v
+                return True
+            Nothing -> go rest
+
+-- Initialize a local variable by inheriting value and attributes from the enclosing dynamic scope
+-- (Bash `local -I` / `shopt -s localvar_inherit`), unless already local in this function.
+inheritLocal ctx name = do
+    alreadyLocal <- hasLocalInCurrentFunction ctx name
+    unless alreadyLocal $ do
+        outer <- readVariable ctx name
+        writeLocal ctx name outer
 
 readVariable ctx name = fst <$> readVariableWithScope ctx name
 readVariableProperties ctx name = fst <$> readVariablePropertiesWithScope ctx name
@@ -1101,22 +1157,24 @@ getCache ctx node = do
 -- Transfer a single CFEffect to the output state.
 transferEffect ctx effect =
     case effect of
+        CFInheritLocal name ->
+            inheritLocal ctx name
         CFReadVariable name ->
             case name of
                 "?" -> void $ readExitCodes ctx
                 _ -> void $ readVariable ctx name
         CFWriteVariable name value -> do
             val <- cfValueToVariableValue ctx value
-            updateVariableValue ctx name val
+            updateVariableValue ctx name value val
         CFWriteGlobal name value -> do
             val <- cfValueToVariableValue ctx value
-            updateGlobalValue ctx name val
+            updateGlobalValue ctx name value val
         CFWriteLocal name value -> do
             val <- cfValueToVariableValue ctx value
-            updateLocalValue ctx name val
+            updateLocalValue ctx name value val
         CFWritePrefix name value -> do
             val <- cfValueToVariableValue ctx value
-            updatePrefixValue ctx name val
+            updatePrefixValue ctx name value val
 
         CFSetProps scope name props ->
             case scope of
@@ -1163,7 +1221,7 @@ transferEffect ctx effect =
             writeFunction ctx name $ FunctionDefinition name entry exit
 
         -- TODO
-        CFUndefineNameref name -> undefineVariable ctx name
+        CFUndefineNameref name -> undefineNameref ctx name
         CFHintArray name -> return ()
         CFHintDefined name -> return ()
 --        _ -> error $ "Unknown effect " ++ show effect
@@ -1344,7 +1402,7 @@ analyzeControlFlow params t =
         runST $ f cfg entry exit
   where
     f cfg entry exit = do
-        let env = createEnvironmentState
+        let env = createEnvironmentState params
         ctx <- newCtx $ cfGraph cfg
         -- Do a dataflow analysis starting on the root node
         exitState <- runRoot ctx env entry exit

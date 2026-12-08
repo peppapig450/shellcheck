@@ -118,7 +118,9 @@ cfgParams :: CFGParameters
 cfgParams = CFGParameters {
     cfLastpipe = False,
     cfPipefail = False,
-    cfSourceAsBoundary = False
+    cfSourceAsBoundary = False,
+    cfShellType = Bash,
+    cfLocalvarInherit = False
 }
 
 -- An example script to play with

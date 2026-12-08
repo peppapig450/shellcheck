@@ -260,7 +260,9 @@ makeParameters spec = params
         -- In 'local' mode, sourced files are data-flow boundaries: their
         -- bodies are not inlined into the CFG (bounds memory on large
         -- mutually-sourcing trees). See CFG.cfSourceAsBoundary.
-        CF.cfSourceAsBoundary = extendedAnalysisMode == ExtendedAnalysisLocal
+        CF.cfSourceAsBoundary = extendedAnalysisMode == ExtendedAnalysisLocal,
+        CF.cfShellType = shellType params,
+        CF.cfLocalvarInherit = shellType params == Bash && containsLocalvarInherit root
     }
     root = asScript spec
 
@@ -296,6 +298,7 @@ containsLastpipe = isOptionSet "lastpipe" Nothing
 containsExecfail = isOptionSet "execfail" Nothing
 containsInheritErrexit = isOptionSet "inherit_errexit" Nothing
 containsPosix = isOptionSet "posix" Nothing
+containsLocalvarInherit = isOptionSet "localvar_inherit" Nothing
 
 
 -- Make sure all shells in supportedShellDialects resolve with shellForExecutable

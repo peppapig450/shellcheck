@@ -114,6 +114,7 @@ data CFEdge =
 data CFEffect =
     CFSetProps (Maybe Scope) String (S.Set CFVariableProp)
     | CFUnsetProps (Maybe Scope) String (S.Set CFVariableProp)
+    | CFInheritLocal String
     | CFReadVariable String
     | CFWriteVariable String CFValue
     | CFWriteGlobal String CFValue
@@ -160,7 +161,7 @@ data CFStringPart =
   deriving (Eq, Ord, Show, Generic, NFData)
 
 -- The properties of a variable
-data CFVariableProp = CFVPExport | CFVPArray | CFVPAssociative | CFVPInteger | CFVPReadonly
+data CFVariableProp = CFVPExport | CFVPArray | CFVPAssociative | CFVPInteger | CFVPReadonly | CFVPNameref
   deriving (Eq, Ord, Show, Generic, NFData)
 
 -- Options when generating CFG
@@ -172,7 +173,11 @@ data CFGParameters = CFGParameters {
     -- Treat 'source'd files as data-flow boundaries: don't inline their
     -- bodies into the CFG. Bounds memory when many inputs source a shared
     -- tree (each includer would otherwise re-analyze the whole tree).
-    cfSourceAsBoundary :: Bool
+    cfSourceAsBoundary :: Bool,
+    -- The shell dialect being analyzed (affects built-in arrays and ksh function scoping)
+    cfShellType :: Shell,
+    -- Whether Bash's localvar_inherit shopt is enabled
+    cfLocalvarInherit :: Bool
 }
 
 data CFGResult = CFGResult {
@@ -391,9 +396,9 @@ subshell id reason p = do
     newNodeRange $ CFExecuteSubshell reason start end
 
 
-withFunctionScope p = do
+withFunctionScope createsLocal p = do
     end <- newNode CFStructuralNode
-    body <- local (\c -> c { cfReturnTarget = Just end, cfIsFunction = True }) p
+    body <- local (\c -> c { cfReturnTarget = Just end, cfIsFunction = createsLocal }) p
     linkRanges [body, nodeToRange end]
 
 -- Anything that happens recursively in f will be attributed to this id
@@ -596,8 +601,11 @@ build t = do
             -- up front to avoid figuring out which commands named "run" belong to Bats.
             status <- newNodeRange $ applySingle $ IdTagged id $ CFWriteVariable "status" CFValueInteger
             output <- newNodeRange $ applySingle $ IdTagged id $ CFWriteVariable "output" CFValueString
+            linesVar <- newNodeRange $ applySingle $ IdTagged id $ CFWriteVariable "lines" CFValueArray
+            stderrVar <- newNodeRange $ applySingle $ IdTagged id $ CFWriteVariable "stderr" CFValueString
+            stderrLines <- newNodeRange $ applySingle $ IdTagged id $ CFWriteVariable "stderr_lines" CFValueArray
             main <- build body
-            linkRanges [status, output, main]
+            linkRanges [status, output, linesVar, stderrVar, stderrLines, main]
 
         T_BraceExpansion _ list -> sequentially list
 
@@ -749,10 +757,14 @@ build t = do
         T_ForIn id name words body -> forInHelper id name words body
 
         -- For functions we generate an unlinked subgraph, and mention that in its definition node
-        T_Function id _ _ name body -> do
+        T_Function id (FunctionKeyword hasKeyword) _ name body -> do
+            shell <- reader $ cfShellType . cfParameters
+            -- In ksh93, only `function f { ...; }` creates local scope for `typeset`;
+            -- POSIX `f() { ...; }` creates globals.
+            let createsLocal = shell /= Ksh || hasKeyword
             range <- local (\c -> c { cfExitTarget = Nothing }) $ do
                 entry <- newNodeRange $ CFEntryPoint $ "function " ++ name
-                f <- withFunctionScope $ build body
+                f <- withFunctionScope createsLocal $ build body
                 linkRange entry f
             let (Range entry exit) = range
             definition <- newNodeRange (applySingle $ IdTagged id $ CFDefineFunction name id entry exit)
@@ -957,6 +969,7 @@ handleCommand simpleCmdToken vars args literalCmd = do
 
         Just "mapfile" -> regularExpansionWithStatus vars args $ handleMapfile args
         Just "readarray" -> regularExpansionWithStatus vars args $ handleMapfile args
+        Just "compgen" -> regularExpansionWithStatus vars args $ handleCompgen args
 
         Just "read" -> regularExpansionWithStatus vars args $ handleRead args
 
@@ -1024,97 +1037,112 @@ handleCommand simpleCmdToken vars args literalCmd = do
 
     handleDeclare (_ NE.:| args) = do
         isFunc <- asks cfIsFunction
-        -- This is a bit of a kludge: we don't have great support for things like
-        -- 'declare -i x=$x' so do one round with declare x=$x, followed by declare -i x
-        let (evaluated, assignments, added, removed) = mconcat $ map (toEffects isFunc) args
-        before <- sequentially $ evaluated
-        assignments <- newNodeRange $ CFApplyEffects assignments
-        addedProps <- if null added then newStructuralNode else newNodeRange $ CFApplyEffects added
-        removedProps <- if null removed then newStructuralNode else newNodeRange $ CFApplyEffects removed
-        result <- newNodeRange $ CFSetExitCode (getId simpleCmdToken)
-        linkRanges [before, assignments, addedProps, removedProps, result]
-      where
-        opts = map fst $ getGenericOpts args
-        array = "a" `elem` opts || associative
-        associative = "A" `elem` opts
-        integer = "i" `elem` opts
-        func = "f" `elem` opts || "F" `elem` opts
-        global = "g" `elem` opts
-        export = "x" `elem` opts
-        -- 'readonly' is like 'declare -r', except it doesn't make variables local
-        isReadonlyCommand = literalCmd == Just "readonly"
-        readonly = "r" `elem` opts || isReadonlyCommand
-        writer isFunc =
-            case () of
-                _ | global -> CFWriteGlobal
-                _ | isFunc && not isReadonlyCommand -> CFWriteLocal
-                _ -> CFWriteVariable
+        localvarInherit <- reader $ cfLocalvarInherit . cfParameters
+        let (flagMap, operands) = parseDeclareFlags args
+            flagOn c = M.lookup c flagMap == Just True
+            flagOff c = M.lookup c flagMap == Just False
 
-        scope isFunc =
-            case () of
-                _ | global -> Just GlobalScope
-                _ | isFunc && not isReadonlyCommand -> Just LocalScope
-                _ -> Nothing
+            associative = flagOn 'A'
+            array = flagOn 'a' || associative
+            integer = flagOn 'i'
+            nameref = flagOn 'n'
+            func = flagOn 'f' || flagOn 'F'
+            printing = flagOn 'p'
+            global = flagOn 'g'
+            export = flagOn 'x'
+            -- 'readonly' is like 'declare -r', except it doesn't make variables local
+            isReadonlyCommand = literalCmd == Just "readonly"
+            readonly = flagOn 'r' || isReadonlyCommand
+            isLocalScope = isFunc && not global && not isReadonlyCommand
+            inherit = isLocalScope && (flagOn 'I' || localvarInherit)
 
-        addedProps = S.fromList $ concat $ [
-            [ CFVPArray | array ],
-            [ CFVPInteger | integer ],
-            [ CFVPExport | export ],
-            [ CFVPAssociative | associative ],
-            -- 'readonly -f' and 'declare -rf' apply to functions, not variables
-            [ CFVPReadonly | readonly && not func ]
-          ]
-
-        removedProps = S.fromList $ concat $ [
-            -- Array property can't be unset
-            [ CFVPInteger | 'i' `elem` unsetOptions ],
-            [ CFVPExport | 'e' `elem` unsetOptions ]
-          ]
-
-        toEffects isFunc (T_Assignment id mode var idx t) =
-            let
-                pre = idx ++ [t]
-                val = [ IdTagged id $ (writer isFunc) var $ CFValueComputed (getId t) $ [ CFStringVariable var | mode == Append ] ++ tokenToParts t ]
-                added = [ IdTagged id $ CFSetProps (scope isFunc) var addedProps | not $ S.null addedProps ]
-                removed = [ IdTagged id $ CFUnsetProps (scope isFunc) var addedProps | not $ S.null removedProps ]
-            in
-                (pre, val, added, removed)
-
-        toEffects isFunc t =
-            let
-                id = getId t
-                pre = [t]
-                literal = getLiteralStringDef "\0" t
-                isKnown = '\0' `notElem` literal
-                match = fmap head $ variableAssignRegex `matchRegex` literal
-                name = fromMaybe literal match
-
-                asLiteral =
-                    IdTagged id $ (writer isFunc) name $
-                        CFValueComputed (getId t) [ CFStringLiteral $ drop 1 $ dropWhile (/= '=') $ literal ]
-                asUnknown =
-                    IdTagged id $ (writer isFunc) name $
-                        CFValueString
-
-                added = [ IdTagged id $ CFSetProps (scope isFunc) name addedProps ]
-                removed = [ IdTagged id $ CFUnsetProps (scope isFunc) name removedProps ]
-
-            in
+            writer =
                 case () of
-                    _ | not (isVariableName name) -> (pre, [], [], [])
-                    _ | isJust match && isKnown -> (pre, [asLiteral], added, removed)
-                    _ | isJust match -> (pre, [asUnknown], added, removed)
-                    -- e.g. declare -i x
-                    _ -> (pre, [], added, removed)
+                    _ | global -> CFWriteGlobal
+                    _ | isLocalScope -> CFWriteLocal
+                    _ -> CFWriteVariable
 
-        -- find "ia" from `define +i +a`
-        unsetOptions :: String
-        unsetOptions =
-            let
-                strings = mapMaybe getLiteralString args
-                plusses = filter ("+" `isPrefixOf`) strings
-            in
-                concatMap (drop 1) plusses
+            scope =
+                case () of
+                    _ | global -> Just GlobalScope
+                    _ | isLocalScope -> Just LocalScope
+                    _ -> Nothing
+
+            addedProps = S.fromList $ concat [
+                [ CFVPArray | array ],
+                [ CFVPInteger | integer ],
+                [ CFVPExport | export ],
+                [ CFVPAssociative | associative ],
+                [ CFVPNameref | nameref && not func ],
+                -- 'readonly -f' and 'declare -rf' apply to functions, not variables
+                [ CFVPReadonly | readonly && not func ]
+              ]
+
+            removedProps = S.fromList $ concat [
+                -- Array property can't be unset
+                [ CFVPInteger | flagOff 'i' ],
+                [ CFVPExport | flagOff 'x' ],
+                [ CFVPNameref | flagOff 'n' ]
+              ]
+
+            isArrayToken T_Array {} = True
+            isArrayToken _ = False
+
+            buildOperand t@(T_Assignment id mode var idx rhs) = do
+                evalRange <- sequentially (idx ++ [rhs])
+                let val = if not (null idx) || isArrayToken rhs
+                          then CFValueArray
+                          else CFValueComputed (getId rhs) $ [ CFStringVariable var | mode == Append ] ++ tokenToParts rhs
+                inheritNode <- if inherit
+                               then newNodeRange $ applySingle $ IdTagged id $ CFInheritLocal var
+                               else newStructuralNode
+                assignNode <- newNodeRange $ applySingle $ IdTagged id $ writer var val
+                addedNode <- if S.null addedProps
+                             then newStructuralNode
+                             else newNodeRange $ applySingle $ IdTagged id $ CFSetProps scope var addedProps
+                removedNode <- if S.null removedProps
+                               then newStructuralNode
+                               else newNodeRange $ applySingle $ IdTagged id $ CFUnsetProps scope var removedProps
+                range <- linkRanges [evalRange, inheritNode, assignNode, addedNode, removedNode]
+                registerNode id range
+                return range
+
+            buildOperand t = do
+                evalRange <- build t
+                let id = getId t
+                    literal = getLiteralStringDef "\0" t
+                    isKnown = '\0' `notElem` literal
+                    match = fmap head $ variableAssignRegex `matchRegex` literal
+                    name = fromMaybe literal match
+                if not (isVariableName name)
+                  then return evalRange
+                  else do
+                    inheritNode <- if inherit
+                                   then newNodeRange $ applySingle $ IdTagged id $ CFInheritLocal name
+                                   else newStructuralNode
+                    assignNode <- case () of
+                        _ | isJust match && isKnown ->
+                            newNodeRange $ applySingle $ IdTagged id $ writer name $
+                                CFValueComputed id [ CFStringLiteral $ drop 1 $ dropWhile (/= '=') literal ]
+                        _ | isJust match ->
+                            newNodeRange $ applySingle $ IdTagged id $ writer name CFValueString
+                        _ -> newStructuralNode
+                    addedNode <- if S.null addedProps && scope /= Just LocalScope
+                                 then newStructuralNode
+                                 else newNodeRange $ applySingle $ IdTagged id $ CFSetProps scope name addedProps
+                    removedNode <- if S.null removedProps
+                                   then newStructuralNode
+                                   else newNodeRange $ applySingle $ IdTagged id $ CFUnsetProps scope name removedProps
+                    range <- linkRanges [evalRange, inheritNode, assignNode, addedNode, removedNode]
+                    registerNode id range
+                    return range
+
+        operandRanges <- if printing || func
+                         then mapM build operands
+                         else mapM buildOperand operands
+        start <- newStructuralNode
+        result <- newNodeRange $ CFSetExitCode (getId simpleCmdToken)
+        linkRanges $ [start] ++ operandRanges ++ [result]
 
     handlePrintf (_ NE.:| args) =
         newNodeRange $ CFApplyEffects $ maybeToList findVar
@@ -1153,6 +1181,16 @@ handleCommand simpleCmdToken vars args literalCmd = do
             name <- getLiteralString c
             guard $ isVariableName name
             return (getId c, name)
+
+    handleCompgen (_ NE.:| args) =
+        newNodeRange $ CFApplyEffects $ maybeToList findVar
+      where
+        findVar = do
+            let flags = getGenericOpts args
+            (_, (_, value)) <- find ((== "V") . fst) flags
+            name <- getLiteralString value
+            guard $ isVariableName name
+            return $ IdTagged (getId value) $ CFWriteVariable name CFValueArray
 
     handleRead (_ NE.:| args) = newNodeRange $ CFApplyEffects main
       where

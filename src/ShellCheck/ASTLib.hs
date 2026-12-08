@@ -151,6 +151,35 @@ getLeadingFlags = getFlagsUntil (\x -> x == "--" || (not $ "-" `isPrefixOf` x))
 -- Check if a command has a flag.
 hasFlag cmd str = str `elem` (map snd $ getAllFlags cmd)
 
+-- Parse leading -flags (enable) and +flags (disable) left-to-right for declare/typeset/local/readonly,
+-- stopping at "--" or the first non-flag argument.
+parseDeclareFlags :: [Token] -> (Map.Map Char Bool, [Token])
+parseDeclareFlags = go Map.empty
+  where
+    go acc [] = (acc, [])
+    go acc (t:rest) =
+        case getLiteralString t of
+            Just "--" -> (acc, rest)
+            Just ('-':c:cs) -> go (foldl' (\m ch -> Map.insert ch True m) acc (c:cs)) rest
+            Just ('+':c:cs) -> go (foldl' (\m ch -> Map.insert ch False m) acc (c:cs)) rest
+            _ -> (acc, t:rest)
+
+-- If a simple command (optionally prefixed with `builtin`) is declare/typeset/local/readonly,
+-- return (commandName, netFlagMap, operands).
+parseDeclareCommand :: Token -> Maybe (String, Map.Map Char Bool, [Token])
+parseDeclareCommand (T_SimpleCommand _ _ words) =
+    case dropBuiltin words of
+        (cmd:args) -> do
+            name <- getLiteralString cmd
+            guard $ name `elem` ["declare", "typeset", "local", "readonly"]
+            let (flags, operands) = parseDeclareFlags args
+            return (name, flags, operands)
+        _ -> Nothing
+  where
+    dropBuiltin (w:ws) | getLiteralString w == Just "builtin" = dropBuiltin ws
+    dropBuiltin ws = ws
+parseDeclareCommand _ = Nothing
+
 -- Is this token a word that starts with a dash?
 isFlag token =
     case getWordParts token of

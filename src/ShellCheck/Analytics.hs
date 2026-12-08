@@ -1015,39 +1015,110 @@ prop_checkArrayWithoutIndex9 = verifyTree checkArrayWithoutIndex "read -r -a arr
 prop_checkArrayWithoutIndex10 = verifyTree checkArrayWithoutIndex "read -ra arr <<< 'foo bar'; echo \"$arr\""
 prop_checkArrayWithoutIndex11 = verifyNotTree checkArrayWithoutIndex "read -rpfoobar r; r=42"
 prop_checkArrayWithoutIndex12 = verifyNotTree checkArrayWithoutIndex "#!/bin/sh\nPIPESTATUS=foo"
-checkArrayWithoutIndex params _ =
-    doVariableFlowAnalysis readF writeF defaultSet (variableFlow params)
+prop_checkArrayWithoutIndex13 = verifyNotTree checkArrayWithoutIndex "f() { local -n ref=\"$1\"; ref+=(a); }; g() { local -n ref=\"$1\"; echo \"${ref[@]}\"; }"
+prop_checkArrayWithoutIndex14 = verifyNotTree checkArrayWithoutIndex "f() { local -n ref=\"$1\"; ref+=(a); }; g() { local -n ref=\"$1\"; echo \"$ref\"; }"
+prop_checkArrayWithoutIndex15 = verifyNotTree checkArrayWithoutIndex "f() { declare -n ref=\"$1\"; ref+=(a); }; g() { declare -n ref=\"$1\"; echo \"${ref[@]}\"; }"
+prop_checkArrayWithoutIndex16 = verifyNotTree checkArrayWithoutIndex "f() { typeset -n ref=\"$1\"; ref+=(a); }; g() { typeset -n ref=\"$1\"; echo \"${ref[@]}\"; }"
+prop_checkArrayWithoutIndex17 = verifyTree checkArrayWithoutIndex "ref=(a b)\nf() { local -n ref=target; }\nf\nprintf '%s\\n' \"$ref\""
+prop_checkArrayWithoutIndex18 = verifyTree checkArrayWithoutIndex "ref=(a b)\nf() { local -n ref=target; }\nf\nref+=c"
+prop_checkArrayWithoutIndex19 = verifyTree checkArrayWithoutIndex "declare -n ref=arr\nref=(a b)\ndeclare -n ref=arr\nprintf '%s\\n' \"$ref\""
+prop_checkArrayWithoutIndex20 = verifyTree checkArrayWithoutIndex "f() { declare -n ref=arr; ref=(a b); declare -n ref=arr; printf '%s\\n' \"$ref\"; }"
+prop_checkArrayWithoutIndex21 = verifyTree checkArrayWithoutIndex "f() { ( local items=scalar ); items=(one two); }\nf\nprintf '%s\\n' \"$items\""
+prop_checkArrayWithoutIndex22 = verifyTree checkArrayWithoutIndex "f() { local items=scalar; declare -ga items=(one two); }\nf\nprintf '%s\\n' \"$items\""
+prop_checkArrayWithoutIndex23 = verifyTree checkArrayWithoutIndex "f() { local items=(one two); g; }\ng() { printf '%s\\n' \"$items\"; }\nf"
+prop_checkArrayWithoutIndex24 = verifyTree checkArrayWithoutIndex "items=(one two)\nf() { local -I items=changed; printf '%s\\n' \"$items\"; }\nf"
+prop_checkArrayWithoutIndex25 = verifyTree checkArrayWithoutIndex "shopt -s localvar_inherit\nitems=(one two)\nf() { local items=changed; printf '%s\\n' \"$items\"; }\nf"
+prop_checkArrayWithoutIndex26 = verifyTree checkArrayWithoutIndex "items=(one two)\nf() { if \"$1\"; then local items=scalar; fi; printf '%s\\n' \"$items\"; }\nf false"
+prop_checkArrayWithoutIndex27 = verifyTree checkArrayWithoutIndex "#!/bin/ksh\nf() { typeset -a items=(one two); }\nf\nprintf '%s\\n' \"$items\""
+prop_checkArrayWithoutIndex28 = verifyNotTree checkArrayWithoutIndex "#!/bin/ksh\nfunction f { typeset -a items=(one two); }\nf\nprintf '%s\\n' \"$items\""
+prop_checkArrayWithoutIndex29 = verifyNotTree checkArrayWithoutIndex "items=(one two)\nf() { local items=scalar; printf '%s\\n' \"$items\"; }\nf"
+prop_checkArrayWithoutIndex30 = verifyNotTree checkArrayWithoutIndex "f() { local items=(one two); g; }\ng() { printf '%s\\n' \"${items[0]}\"; local items=scalar; printf '%s\\n' \"$items\"; }\nf"
+prop_checkArrayWithoutIndex31 = verifyTree checkArrayWithoutIndex "f() { local -a items=(one two); local items=scalar; }\nf"
+prop_checkArrayWithoutIndex32 = verifyNotTree checkArrayWithoutIndex "# shellcheck extended-analysis=false\nf() { local -n ref=\"$1\"; ref+=(a); }; g() { local -n ref=\"$1\"; echo \"${ref[@]}\"; }"
+prop_checkArrayWithoutIndex33 = verifyTree checkArrayWithoutIndex "# shellcheck extended-analysis=false\nref=(a b)\nf() { local -n ref=target; }\nf\nprintf '%s\\n' \"$ref\""
+checkArrayWithoutIndex params root =
+    case cfgAnalysis params of
+        Just cfga -> execWriter $ doAnalysis (checkNode cfga) root
+        Nothing -> checkArrayWithoutIndexFallback params
   where
-    defaultSet = S.fromList $ if shellType params == Bash then arrayVariables else []
-    readF _ (T_DollarBraced id _ token) _ = do
-        s <- get
-        return . maybeToList $ do
-            name <- getLiteralString token
-            guard $ S.member name s
-            return $ makeComment WarningC id 2128
-                    "Expanding an array without an index only gives the first element."
-    readF _ _ _ = return []
+    parents = parentMap params
 
-    writeF _ (T_Assignment id mode name [] _) _ (DataString _) = do
-        isArray <- gets (S.member name)
-        return $ if not isArray then [] else
-            case mode of
-                Assign -> [makeComment WarningC id 2178 "Variable was used as an array but is now assigned a string."]
-                Append -> [makeComment WarningC id 2179 "Use array+=(\"item\") to append items to an array."]
+    checkNode cfga t =
+        case t of
+            T_DollarBraced id _ token -> sequence_ $ do
+                name <- getLiteralString token
+                state <- CF.getIncomingState cfga id
+                guard $ CF.variableMayBeArray state name == Just True
+                return $ warn id 2128 "Expanding an array without an index only gives the first element."
 
-    writeF _ t name (DataArray _) = do
-        modify (S.insert name)
-        return []
-    writeF _ expr name _ = do
-        if isIndexed expr
-          then modify (S.insert name)
-          else modify (S.delete name)
-        return []
+            T_Assignment id mode name [] word ->
+                unless (isArrayWord word || isPrefixToCommand t || isExemptDeclare t) $ sequence_ $ do
+                    state <- CF.getOutgoingState cfga id
+                    guard $ CF.variableMayBeArray state name == Just True
+                    return $ case mode of
+                        Assign -> warn id 2178 "Variable was used as an array but is now assigned a string."
+                        Append -> warn id 2179 "Use array+=(\"item\") to append items to an array."
 
-    isIndexed expr =
-        case expr of
-            T_Assignment _ _ _ (_:_) _ -> True
+            _ -> return ()
+
+    isArrayWord T_Array {} = True
+    isArrayWord _ = False
+
+    isPrefixToCommand t =
+        case Map.lookup (getId t) parents of
+            Just (T_SimpleCommand _ vars (_:_)) -> any (\v -> getId v == getId t) vars
             _ -> False
+
+    isExemptDeclare t =
+        case Map.lookup (getId t) parents >>= parseDeclareCommand of
+            Just (_, flags, _) ->
+                Map.lookup 'n' flags == Just True
+                || Map.lookup 'a' flags == Just True
+                || Map.lookup 'A' flags == Just True
+            Nothing -> False
+
+    -- Fallback when extended analysis (CFG) is disabled
+    checkArrayWithoutIndexFallback params =
+        doVariableFlowAnalysis readF writeF defaultSet (variableFlow params)
+      where
+        defaultSet = S.fromList $ if shellType params == Bash then arrayVariables else []
+        readF _ (T_DollarBraced id _ token) _ = do
+            s <- get
+            return . maybeToList $ do
+                name <- getLiteralString token
+                guard $ S.member name s
+                return $ makeComment WarningC id 2128
+                        "Expanding an array without an index only gives the first element."
+        readF _ _ _ = return []
+
+        writeF base (T_Assignment id mode name [] _) _ (DataString _)
+            | isNamerefDecl base = return []
+            | otherwise = do
+                isArray <- gets (S.member name)
+                return $ if not isArray then [] else
+                    case mode of
+                        Assign -> [makeComment WarningC id 2178 "Variable was used as an array but is now assigned a string."]
+                        Append -> [makeComment WarningC id 2179 "Use array+=(\"item\") to append items to an array."]
+
+        writeF _ t name (DataArray _) = do
+            modify (S.insert name)
+            return []
+        writeF _ expr name _ = do
+            if isIndexed expr
+              then modify (S.insert name)
+              else modify (S.delete name)
+            return []
+
+        isIndexed expr =
+            case expr of
+                T_Assignment _ _ _ (_:_) _ -> True
+                _ -> False
+
+        isNamerefDecl base =
+            case parseDeclareCommand base of
+                Just (cmdName, flags, _) ->
+                    cmdName /= "readonly" && Map.lookup 'n' flags == Just True
+                Nothing -> False
 
 prop_checkStderrRedirect = verify checkStderrRedirect "test 2>&1 > cow"
 prop_checkStderrRedirect2 = verifyNot checkStderrRedirect "test > cow 2>&1"
@@ -2141,6 +2212,7 @@ prop_subshellAssignmentCheck35 = verifyNotTree subshellAssignmentCheck "#!/usr/b
 prop_subshellAssignmentCheck40 = verifyNotTree subshellAssignmentCheck "#!/usr/bin/env bats\n@test 'foo' { ( run true; ) & run true; echo $status; }"
 prop_subshellAssignmentCheck41 = verifyTree subshellAssignmentCheck "( run true; ); echo $status"
 prop_subshellAssignmentCheck42 = verifyNotTree subshellAssignmentCheck "#!/usr/bin/env bats\n@test 'foo' { run true | cat; }\n@test 'bar' { true; }"
+prop_subshellAssignmentCheck43 = verifyNotTree subshellAssignmentCheck "target=kept\nf() { ( ref=discarded ); local -n ref; ref=target; printf '%s\\n' \"$ref\"; }\nf\nprintf '%s\\n' \"$target\""
 subshellAssignmentCheck params t =
     let flow = variableFlow params
         check = findSubshelled flow [(InSubshell "oops",[])] Map.empty
@@ -2557,13 +2629,50 @@ prop_checkUnused54 = verifyNotTree checkUnusedAssignments "#!/usr/bin/env bats\n
 prop_checkUnused55 = verifyTree checkUnusedAssignments "run=1"
 prop_checkUnused56 = verifyNotTree checkUnusedAssignments "run foo bar"
 prop_checkUnused57 = verifyTree checkUnusedAssignments "#!/usr/bin/env bats\n@test 'foo' { output=$(true); }"
+prop_checkUnused58 = verifyNotTree checkUnusedAssignments "f() { local -n out=\"$1\"; out=1; }"
+prop_checkUnused59 = verifyNotTree checkUnusedAssignments "declare -n out=\"$1\"; out=1"
+prop_checkUnused60 = verifyNotTree checkUnusedAssignments "typeset -n out=\"$1\"; out=1"
+prop_checkUnused61 = verifyNotTree checkUnusedAssignments "f() { local -n out; out=1; }"
+prop_checkUnused62 = verifyNotTree checkUnusedAssignments "f() { local -n dirs_ref=\"$1\"; mapfile -t dirs_ref < <(true); }"
+prop_checkUnused63 = verifyTree checkUnusedAssignments "target=before\nf() { local -n out=target; out=written; }\nf\nout=dead\nprintf '%s\\n' \"$target\""
+prop_checkUnused64 = verifyTree checkUnusedAssignments "declare -n aliasname=destination"
+prop_checkUnused65 = verifyTree checkUnusedAssignments "declare -n +n out=plain"
+prop_checkUnused66 = verifyTree checkUnusedAssignments "declare -n out=target; unset -n out; out=plain"
+prop_checkUnused67 = verifyTree checkUnusedAssignments "declare -n out=target; declare +n out=plain"
+prop_checkUnused68 = verifyTree checkUnusedAssignments "declare -n out=target\nf() { local out=dead; }\nf"
+prop_checkUnused69 = verifyNotTree checkUnusedAssignments "target=before\nf() { local -n out=\"$1\"; out=written; }\nf target\nprintf '%s\\n' \"$target\""
 
 checkUnusedAssignments params t = execWriter (mapM_ warnFor unused)
   where
     flow = variableFlow params
     references = Map.union (Map.fromList [(stripSuffix name, ()) | Reference (base, token, name) <- flow]) defaultMap
 
-    assignments = Map.fromList [(name, token) | Assignment (base, token, name, _) <- flow, isVariableName name, not $ isBats base]
+    allAssignments =
+        [(base, token, name) | Assignment (base, token, name, _) <- flow, isVariableName name, not $ isBats base]
+
+    isNetNamerefDecl cmd =
+        case parseDeclareCommand cmd of
+            Just (cmdName, flags, _) ->
+                cmdName /= "readonly"
+                && Map.lookup 'n' flags == Just True
+                && Map.lookup 'f' flags /= Just True
+                && Map.lookup 'F' flags /= Just True
+                && Map.lookup 'p' flags /= Just True
+            Nothing -> False
+
+    isActiveNamerefWrite (base, token, name) =
+        not (isNetNamerefDecl base) && fromMaybe False (do
+            cfga <- cfgAnalysis params
+            state <- CF.getOutgoingState cfga (getId token) `mplus` CF.getOutgoingState cfga (getId base)
+            CF.variableMayBeNameref state name)
+
+    namerefWrites = Map.fromList [(name, ()) | a@(_, _, name) <- allAssignments, isActiveNamerefWrite a]
+
+    namerefDeclAssignments =
+        Map.fromList [(name, token) | (base, token, name) <- allAssignments, isNetNamerefDecl base]
+    normalAssignments =
+        Map.fromList [(name, token) | a@(base, token, name) <- allAssignments, not (isNetNamerefDecl base), not (isActiveNamerefWrite a)]
+
     -- Variables set by bats' run (or pretended to be set by @test)
     -- are for the caller to check, if needed
     isBats t = case t of
@@ -2571,7 +2680,9 @@ checkUnusedAssignments params t = execWriter (mapM_ warnFor unused)
         T_BatsTest {} -> True
         _ -> False
 
-    unused = Map.assocs $ Map.difference assignments references
+    unused = Map.assocs $ Map.union
+        (Map.difference normalAssignments references)
+        (Map.difference namerefDeclAssignments (Map.union references namerefWrites))
 
     warnFor (name, token) =
         unless ("_" `isPrefixOf` name || hasAllexport params) $
