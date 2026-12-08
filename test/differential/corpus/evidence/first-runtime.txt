@@ -1,0 +1,76 @@
+subshell
+  1 [(2128, 4, 16)]
+  0 []
+  shell 0 'one\n' ''
+dynamic-scope
+  1 [(2128, 3, 22)]
+  0 []
+  shell 0 'one\n' ''
+global-under-local
+  1 [(2128, 4, 16)]
+  0 []
+  shell 0 'one\n' ''
+inherit-local
+  1 [(2178, 3, 16), (2128, 3, 46)]
+  0 []
+  shell 0 'changed\n' ''
+conditional-shadow
+  1 [(2178, 3, 27), (2128, 3, 60)]
+  0 []
+  shell 0 'one\n' ''
+ksh-global
+  1 [(2128, 4, 16)]
+  0 []
+  shell 0 'one\n' ''
+ksh-local-control
+  1 [(2128, 4, 16)]
+  0 []
+  shell 0 '\n' ''
+fake-subshell-read
+  0 []
+  1 [(2030, 4, 7), (2031, 5, 14)]
+  shell 0 'kept\nkept\n' ''
+unused-global
+  1 [(2034, 5, 1)]
+  0 []
+  shell 0 'written\n' ''
+rebind-to-scalar
+  1 [(2034, 4, 1)]
+  0 []
+  shell 0 'declare -- out="dead"\n' ''
+disable-in-declaration
+  1 [(2034, 2, 15)]
+  0 []
+  shell 0 'declare -- out="plain"\n' ''
+unused-alias-alone
+  1 [(2034, 2, 12)]
+  0 []
+  shell 0 '' ''
+normal-unused-fix
+  1 [(2034, 3, 26)]
+  0 []
+  shell 0 'written\n' ''
+normal-array-fix
+  1 [(2178, 3, 13), (2128, 3, 42)]
+  0 []
+  shell 0 'scalar\n' ''
+normal-nameref-array-fix
+  1 [(2178, 5, 16), (2128, 5, 41)]
+  0 []
+  shell 0 'scalar\none\ntwo\nthree\nscalar\n' ''
+not-actually-nameref-array
+  1 [(2034, 2, 13)]
+  0 []
+  shell 0 'declare -a out=([0]="first")\n' ''
+unused-array-bare-local
+  1 [(2128, 2, 55)]
+  1 [(2128, 2, 55)]
+  shell 0 'one\n' ''
+literal-target-existing-limitation
+  1 [(2034, 2, 1)]
+  1 [(2034, 2, 1)]
+  shell 0 'before\n' ''
+bare-array-target-existing-limitation
+  1 [(2034, 2, 1)]
+  1 [(2034, 2, 1)]
+  shell 0 'one\n' ''

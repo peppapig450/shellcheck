@@ -1,0 +1,88 @@
+hidden-global-scalar-warning
+  baseline []
+  candidate [(2178, 3, 34)]
+  0 'after\n' ''
+hidden-global-array-append
+  baseline [(2178, 3, 13), (2179, 3, 38)]
+  candidate []
+  0 '<one>\n<two>\n' ''
+not-inherit-fixed-array
+  baseline []
+  candidate [(2128, 3, 37)]
+  0 '<>\n' ''
+scope-exception-ksh
+  baseline []
+  candidate [(2128, 4, 31)]
+  0 '<scalar>\n' ''
+scope-exception-ksh-control
+  baseline []
+  candidate [(2128, 4, 24)]
+  0 '<>\n' ''
+scope-exception-ksh-no-arith
+  baseline [(2128, 4, 31)]
+  candidate [(2128, 4, 31)]
+  0 '<scalar>\n' ''
+move-unused-diagnostic
+  baseline [(2034, 5, 1)]
+  candidate [(2034, 3, 1)]
+  0 'new\n' ''
+read-scalar-retains-array
+  baseline []
+  candidate [(2128, 4, 18)]
+  0 '<changed>\n' ''
+printf-create-real-multiple
+  baseline [(2128, 4, 18)]
+  candidate []
+  0 '<one>\n' ''
+array-flags-local-inherit
+  baseline [(2178, 2, 42)]
+  candidate []
+  0 'changed\ntwo\n' ''
+missing-scalar-bare-nameref-decl
+  baseline [(2034, 3, 1)]
+  candidate []
+  0 '' ''
+same-command-attributes
+  baseline [(2318, 3, 12)]
+  candidate [(2318, 3, 12)]
+  0 '\n' '/tmp/shellcheck-reaudit.yqoFBWf8/repros/same-command-attributes.sh: line 3: declare: one two: arithmetic syntax error in expression (error token is "two")\n'
+same-command-readonly
+  baseline [(2318, 3, 10), (2086, 4, 17)]
+  candidate [(2318, 3, 10)]
+  0 '<two>\n<words>\n' ''
+same-command-build-string-dollarbrace
+  baseline [(2318, 3, 9), (2086, 4, 17)]
+  candidate [(2318, 3, 9)]
+  0 '<two>\n<words>\n' ''
+ksh-plain-func-uses-caller-local
+  baseline [(2128, 3, 58), (2178, 4, 15), (2128, 6, 18)]
+  candidate [(2128, 3, 58), (2178, 4, 15)]
+  0 '<changed>\n<international>\n' ''
+kshtypeset-global-write-delta
+  baseline []
+  candidate []
+  0 '<one>\n' ''
+bash-callee-write-caller-array
+  baseline []
+  candidate []
+  0 '<one>\n' ''
+conditional-nameref-branch-no-external-write
+  baseline [(2034, 2, 62)]
+  candidate [(2034, 2, 53)]
+  0 '' ''
+source-setting-option
+  baseline []
+  candidate [(2128, 4, 37)]
+  0 '<one>\n' ''
+unset-stray-target-is-unchanged
+  baseline [(2179, 4, 1)]
+  candidate []
+  0 '<onethree>\n<two>\n' ''
+array-decl-invalid-n
+  baseline [(2178, 4, 12), (2034, 5, 1), (2178, 5, 1)]
+  candidate [(2034, 3, 1), (2178, 5, 1)]
+  0 '<old>\n' '/tmp/shellcheck-reaudit.yqoFBWf8/repros/array-decl-invalid-n.sh: line 4: declare: items: reference variable cannot be an array\n'
+again-same-command-array-but-existing-was-array
+  baseline [(2318, 3, 9), (2128, 3, 33)]
+  candidate [(2318, 3, 9), (2128, 3, 33)]
+  0 '<one>\n' ''
