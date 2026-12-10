@@ -190,16 +190,39 @@ data CFGResult = CFGResult {
 buildGraph :: CFGParameters -> Token -> CFGResult
 buildGraph params root =
     let
-        (nextNode, base) = execRWS (buildRoot root) (newCFContext params) 0
-        (nodes, edges, mapping, association) =
+        rootId = getId root
+        entryNode = 0
+        impliedExitNode = 1
+        endNode = 2
+        initCtx = CFContext {
+            cfIsCondition = False,
+            cfScopeContext = TopLevelContext,
+            cfLoopStack = [],
+            cfTokenStack = [rootId],
+            cfExitTarget = ResolvedExitTarget endNode,
+            cfReturnTarget = impliedExitNode,
+            cfParameters = params
+        }
+        rootData = CFGraphData {
+            cfgNodes = [(entryNode, CFEntryPoint "MAIN"), (impliedExitNode, CFImpliedExit), (endNode, CFStructuralNode)],
+            cfgEdges = [],
+            cfgIdRanges = [],
+            cfgIdNodes = [(rootId, entryNode), (rootId, impliedExitNode), (rootId, endNode)]
+        }
+        (_, built) = execRWS (buildRoot root entryNode impliedExitNode endNode) initCtx 3
+        cleaned =
 --            renumberTopologically $
                 removeUnnecessaryStructuralNodes
-                    base
+                    (rootData <> built)
+        nodes = cfgNodes cleaned
+        edges = cfgEdges cleaned
+        mapping = cfgIdRanges cleaned
+        association = cfgIdNodes cleaned
 
-        idToRange = M.fromList mapping
-        isRealEdge (from, to, edge) = case edge of CFEFlow -> True; CFEExit -> True; _ -> False
+        idToRange = M.fromList $ map (\(id, range) -> (id, rangeToPair range)) mapping
+        isRealEdge (_, _, edge) = case edge of CFEFlow -> True; CFEExit -> True; _ -> False
         onlyRealEdges = filter isRealEdge edges
-        (_, mainExit) = fromJust $ M.lookup (getId root) idToRange
+        (_, mainExit) = M.findWithDefault (error $ pleaseReport "Missing root range") rootId idToRange
 
         result = CFGResult {
             cfGraph = mkGraph nodes edges,
@@ -210,75 +233,70 @@ buildGraph params root =
     in
         result
 
-remapGraph :: M.Map Node Node -> CFW -> CFW
-remapGraph remap (nodes, edges, mapping, assoc) =
-    (
-        map (remapNode remap) nodes,
-        map (remapEdge remap) edges,
-        map (\(id, (a,b)) -> (id, (remapHelper remap a, remapHelper remap b))) mapping,
-        map (\(id, n) -> (id, remapHelper remap n)) assoc
-    )
+remapGraph :: M.Map Node Node -> CFGraphData -> CFGraphData
+remapGraph remap (CFGraphData nodes edges mapping assoc) =
+    CFGraphData {
+        cfgNodes = map (remapNode remap) nodes,
+        cfgEdges = map (remapEdge remap) edges,
+        cfgIdRanges = map (\(id, Range a b) -> (id, Range (remapHelper remap a) (remapHelper remap b))) mapping,
+        cfgIdNodes = map (\(id, n) -> (id, remapHelper remap n)) assoc
+    }
 
 prop_testRenumbering =
     let
         s = CFStructuralNode
-        before = (
-            [(1,s), (3,s), (4, s), (8,s)],
-            [(1,3,CFEFlow), (3,4, CFEFlow), (4,8,CFEFlow)],
-            [(Id 0, (3,4))],
+        before = CFGraphData
+            [(1,s), (3,s), (4, s), (8,s)]
+            [(1,3,CFEFlow), (3,4, CFEFlow), (4,8,CFEFlow)]
+            [(Id 0, Range 3 4)]
             [(Id 1, 3), (Id 2, 4)]
-            )
-        after = (
-            [(0,s), (1,s), (2,s), (3,s)],
-            [(0,1,CFEFlow), (1,2, CFEFlow), (2,3,CFEFlow)],
-            [(Id 0, (1,2))],
+        after = CFGraphData
+            [(0,s), (1,s), (2,s), (3,s)]
+            [(0,1,CFEFlow), (1,2, CFEFlow), (2,3,CFEFlow)]
+            [(Id 0, Range 1 2)]
             [(Id 1, 1), (Id 2, 2)]
-            )
     in after == renumberGraph before
 
 -- Renumber the graph for prettiness, so there are no gaps in node numbers
-renumberGraph :: CFW -> CFW
-renumberGraph g@(nodes, edges, mapping, assoc) =
-    let renumbering = M.fromList (flip zip [0..] $ sort $ map fst nodes)
+renumberGraph :: CFGraphData -> CFGraphData
+renumberGraph g =
+    let renumbering = M.fromList (flip zip [0..] $ sort $ map fst $ cfgNodes g)
     in remapGraph renumbering g
 
 prop_testRenumberTopologically =
     let
         s = CFStructuralNode
-        before = (
-            [(4,s), (2,s), (3, s)],
-            [(4,2,CFEFlow), (2,3, CFEFlow)],
-            [(Id 0, (4,2))],
+        before = CFGraphData
+            [(4,s), (2,s), (3, s)]
+            [(4,2,CFEFlow), (2,3, CFEFlow)]
+            [(Id 0, Range 4 2)]
             []
-            )
-        after = (
-            [(0,s), (1,s), (2,s)],
-            [(0,1,CFEFlow), (1,2, CFEFlow)],
-            [(Id 0, (0,1))],
+        after = CFGraphData
+            [(0,s), (1,s), (2,s)]
+            [(0,1,CFEFlow), (1,2, CFEFlow)]
+            [(Id 0, Range 0 1)]
             []
-            )
     in after == renumberTopologically before
 
 -- Renumber the graph in topological order
-renumberTopologically g@(nodes, edges, mapping, assoc) =
-    let renumbering = M.fromList (flip zip [0..] $ topsort (mkGraph nodes edges :: CFGraph))
+renumberTopologically :: CFGraphData -> CFGraphData
+renumberTopologically g =
+    let renumbering = M.fromList (flip zip [0..] $ topsort (mkGraph (cfgNodes g) (cfgEdges g) :: CFGraph))
     in remapGraph renumbering g
 
 prop_testRemoveStructural =
     let
         s = CFStructuralNode
-        before = (
-            [(1,s), (2,s), (3, s), (4,s)],
-            [(1,2,CFEFlow), (2,3, CFEFlow), (3,4,CFEFlow)],
-            [(Id 0, (2,3))],
+        before = CFGraphData
+            [(1,s), (2,s), (3, s), (4,s)]
+            [(1,2,CFEFlow), (2,3, CFEFlow), (3,4,CFEFlow)]
+            [(Id 0, Range 2 3)]
             [(Id 0, 3)]
-            )
-        after = (
-            [(1,s), (3,s), (4,s)],
-            [(1,3,CFEFlow), (3,4,CFEFlow)],
-            [(Id 0, (3,3))],
+        after = CFGraphData
+            [(1,s), (3,s), (4,s)]
+            [(1,3,CFEFlow), (3,4,CFEFlow)]
+            [(Id 0, Range 3 3)]
             [(Id 0, 3)]
-            )
     in after == removeUnnecessaryStructuralNodes before
 
 -- Collapse structural nodes that just form long chains like x->x->x.
@@ -287,14 +305,15 @@ prop_testRemoveStructural =
 -- Note in particular that we can't remove a structural node x in
 -- foo -> x -> bar , because then the pre/post-condition for tokens
 -- previously pointing to x would be wrong.
-removeUnnecessaryStructuralNodes (nodes, edges, mapping, association) =
-    remapGraph recursiveRemapping
-        (
-            filter (\(n, _) -> n `M.notMember` recursiveRemapping) nodes,
-            filter (`S.notMember` edgesToCollapse) edges,
-            mapping,
-            association
-        )
+removeUnnecessaryStructuralNodes :: CFGraphData -> CFGraphData
+removeUnnecessaryStructuralNodes (CFGraphData nodes edges mapping association) =
+    remapGraph recursiveRemapping $
+        CFGraphData {
+            cfgNodes = filter (\(n, _) -> n `M.notMember` recursiveRemapping) nodes,
+            cfgEdges = filter (`S.notMember` edgesToCollapse) edges,
+            cfgIdRanges = mapping,
+            cfgIdNodes = association
+        }
   where
     regularEdges = filter isRegularEdge edges
     inDegree = counter $ map (\(from,to,_) -> to) regularEdges
@@ -343,42 +362,95 @@ remapEdge :: M.Map Node Node -> LEdge CFEdge -> LEdge CFEdge
 remapEdge map (from, to, label) = (remapHelper map from, remapHelper map to, label)
 remapHelper map n = M.findWithDefault n n map
 
-data Range = Range Node Node
+data Range = Range {
+    rangeStart :: Node,
+    rangeEnd :: Node
+} deriving (Eq, Show)
+
+rangeToPair :: Range -> (Node, Node)
+rangeToPair (Range s e) = (s, e)
+
+-- Whether an 'exit' statement's target node is known at CFG build time
+data ExitTarget = ResolvedExitTarget Node | UnresolvedExitTarget
+  deriving (Eq, Show)
+
+-- Whether we are currently building code inside a function body
+data ScopeContext = TopLevelContext | FunctionContext
   deriving (Eq, Show)
 
 data CFContext = CFContext {
     cfIsCondition :: Bool,
-    cfIsFunction :: Bool,
+    cfScopeContext :: ScopeContext,
     cfLoopStack :: [(Node, Node)],
     cfTokenStack :: [Id],
-    cfExitTarget :: Maybe Node,
-    cfReturnTarget :: Maybe Node,
+    cfExitTarget :: ExitTarget,
+    cfReturnTarget :: Node,
     cfParameters :: CFGParameters
 }
-newCFContext params = CFContext {
-    cfIsCondition = False,
-    cfIsFunction = False,
-    cfLoopStack = [],
-    cfTokenStack = [],
-    cfExitTarget = Nothing,
-    cfReturnTarget = Nothing,
-    cfParameters = params
+
+data CFGraphData = CFGraphData {
+    cfgNodes :: [LNode CFNode],
+    cfgEdges :: [LEdge CFEdge],
+    cfgIdRanges :: [(Id, Range)],
+    cfgIdNodes :: [(Id, Node)]
+} deriving (Eq, Show)
+
+instance Semigroup CFGraphData where
+    CFGraphData n1 e1 r1 i1 <> CFGraphData n2 e2 r2 i2 =
+        CFGraphData (n1 <> n2) (e1 <> e2) (r1 <> r2) (i1 <> i2)
+
+instance Monoid CFGraphData where
+    mempty = CFGraphData [] [] [] []
+
+data CaseBranch = CaseBranch {
+    cbCond :: Range,
+    cbBody :: Range,
+    cbNextCond :: Range,
+    cbNextBody :: Range
 }
 
+data CaseBranchTarget = CaseBranchTarget {
+    cbtCond :: Range,
+    cbtBody :: Range
+}
+
+data DeclareEffects = DeclareEffects {
+    deEvaluated :: [Token],
+    deAssignments :: [IdTagged CFEffect],
+    deAddedProps :: [IdTagged CFEffect],
+    deRemovedProps :: [IdTagged CFEffect]
+}
+
+instance Semigroup DeclareEffects where
+    DeclareEffects e1 a1 p1 r1 <> DeclareEffects e2 a2 p2 r2 =
+        DeclareEffects (e1 <> e2) (a1 <> a2) (p1 <> p2) (r1 <> r2)
+
+instance Monoid DeclareEffects where
+    mempty = DeclareEffects [] [] [] []
+
+writeEffectForScope :: Maybe Scope -> String -> CFValue -> CFEffect
+writeEffectForScope scope =
+    case scope of
+        Just PrefixScope -> CFWritePrefix
+        Just LocalScope -> CFWriteLocal
+        Just GlobalScope -> CFWriteGlobal
+        Nothing -> CFWriteVariable
+
 -- The monad we generate a graph in
-type CFM a = RWS CFContext CFW Int a
-type CFW = ([LNode CFNode], [LEdge CFEdge], [(Id, (Node, Node))], [(Id, Node)])
+type CFM a = RWS CFContext CFGraphData Int a
 
 newNode :: CFNode -> CFM Node
 newNode label = do
     n <- get
     stack <- asks cfTokenStack
     put (n+1)
-    tell ([(n, label)], [], [], map (\c -> (c, n)) stack)
+    tell mempty {
+        cfgNodes = [(n, label)],
+        cfgIdNodes = map (\c -> (c, n)) stack
+    }
     return n
 
 newNodeRange :: CFNode -> CFM Range
--- newNodeRange label = nodeToRange <$> newNode label
 newNodeRange label = nodeToRange <$> newNode label
 
 -- Build a disjoint piece of the graph and return a CFExecuteSubshell. The Id is used purely for debug naming.
@@ -386,15 +458,16 @@ subshell :: Id -> String -> CFM Range -> CFM Range
 subshell id reason p = do
     start <- newNode $ CFEntryPoint $ "Subshell " ++ show id ++ ": " ++ reason
     end <- newNode CFStructuralNode
-    middle <- local (\c -> c { cfExitTarget = Just end, cfReturnTarget = Just end}) p
-    linkRanges [nodeToRange start, middle, nodeToRange end]
+    middle <- local (\c -> c { cfExitTarget = ResolvedExitTarget end, cfReturnTarget = end }) p
+    linkRanges (nodeToRange start NE.:| [middle, nodeToRange end])
     newNodeRange $ CFExecuteSubshell reason start end
 
 
+withFunctionScope :: CFM Range -> CFM Range
 withFunctionScope p = do
     end <- newNode CFStructuralNode
-    body <- local (\c -> c { cfReturnTarget = Just end, cfIsFunction = True }) p
-    linkRanges [body, nodeToRange end]
+    body <- local (\c -> c { cfReturnTarget = end, cfScopeContext = FunctionContext }) p
+    linkRanges (body NE.:| [nodeToRange end])
 
 -- Anything that happens recursively in f will be attributed to this id
 under :: Id -> CFM a -> CFM a
@@ -405,10 +478,10 @@ nodeToRange n = Range n n
 
 link :: Node -> Node -> CFEdge -> CFM ()
 link from to label = do
-    tell ([], [(from, to, label)], [], [])
+    tell mempty { cfgEdges = [(from, to, label)] }
 
 registerNode :: Id -> Range -> CFM ()
-registerNode id (Range start end) = tell ([], [], [(id, (start, end))], [])
+registerNode id range = tell mempty { cfgIdRanges = [(id, range)] }
 
 linkRange :: Range -> Range -> CFM Range
 linkRange = linkRangeAs CFEFlow
@@ -420,17 +493,16 @@ linkRangeAs label (Range start mid1) (Range mid2 end) = do
 
 -- Like linkRange but without actually linking
 spanRange :: Range -> Range -> Range
-spanRange (Range start mid1) (Range mid2 end) = Range start end
+spanRange (Range start _) (Range _ end) = Range start end
 
-linkRanges :: [Range] -> CFM Range
-linkRanges [] = error "Empty range"
-linkRanges (first:rest) = foldM linkRange first rest
+linkRanges :: NE.NonEmpty Range -> CFM Range
+linkRanges (first NE.:| rest) = foldM linkRange first rest
 
 sequentially :: [Token] -> CFM Range
 sequentially list = do
     first <- newStructuralNode
     rest <- mapM build list
-    linkRanges (first:rest)
+    linkRanges (first NE.:| rest)
 
 withContext :: (CFContext -> CFContext) -> CFM a -> CFM a
 withContext = local
@@ -443,13 +515,10 @@ asCondition = withContext (\c -> c { cfIsCondition = True })
 
 newStructuralNode = newNodeRange CFStructuralNode
 
-buildRoot :: Token -> CFM Range
-buildRoot t = under (getId t) $ do
-    entry <- newNodeRange $ CFEntryPoint "MAIN"
-    impliedExit <- newNode CFImpliedExit
-    end <- newNode CFStructuralNode
-    start <- local (\c -> c { cfExitTarget = Just end, cfReturnTarget = Just impliedExit}) $ build t
-    range <- linkRanges [entry, start, nodeToRange impliedExit, nodeToRange end]
+buildRoot :: Token -> Node -> Node -> Node -> CFM Range
+buildRoot t entryNode impliedExitNode endNode = do
+    start <- build t
+    range <- linkRanges (nodeToRange entryNode NE.:| [start, nodeToRange impliedExitNode, nodeToRange endNode])
     registerNode (getId t) range
     return range
 
@@ -482,7 +551,7 @@ build t = do
                         then CFValueInteger
                         else CFValueArray
 
-            linkRanges [value, subscript, read, write]
+            linkRanges (value NE.:| [subscript, read, write])
 
         TA_Assignment id op lhs rhs -> do
             -- This is likely an invalid assignment like (( 1 = 2 )), but it
@@ -500,8 +569,8 @@ build t = do
             ifthen <- build a
             elsethen <- build b
             end <- newStructuralNode
-            linkRanges [condition, ifthen, end]
-            linkRanges [condition, elsethen, end]
+            linkRanges (condition NE.:| [ifthen, end])
+            linkRanges (condition NE.:| [elsethen, end])
 
         TA_Variable id name indices -> do
             subscript <- sequentially indices
@@ -510,7 +579,7 @@ build t = do
                 then none
                 else nodeToRange <$> newNode (applySingle $ IdTagged id $ CFHintArray name)
             read <- nodeToRange <$> newNode (applySingle $ IdTagged id $ CFReadVariable name)
-            linkRanges [subscript, hint, read]
+            linkRanges (subscript NE.:| [hint, read])
 
         TA_Unary id op (TA_Variable _ name indices) | "--" `isInfixOf` op || "++" `isInfixOf` op -> do
             subscript <- sequentially indices
@@ -519,7 +588,7 @@ build t = do
                         if null indices
                         then CFValueInteger
                         else CFValueArray
-            linkRanges [subscript, read, write]
+            linkRanges (subscript NE.:| [read, write])
         TA_Unary _ _ arg -> build arg
 
         TC_And _ SingleBracket _ lhs rhs -> do
@@ -530,7 +599,7 @@ build t = do
             right <- build rhs
             end <- newStructuralNode
             -- complete
-            linkRanges [left, right, end]
+            linkRanges (left NE.:| [right, end])
             -- short circuit
             linkRange left end
 
@@ -554,7 +623,7 @@ build t = do
             right <- build rhs
             end <- newStructuralNode
             -- complete
-            linkRanges [left, right, end]
+            linkRanges (left NE.:| [right, end])
             -- short circuit
             linkRange left end
 
@@ -597,7 +666,7 @@ build t = do
             status <- newNodeRange $ applySingle $ IdTagged id $ CFWriteVariable "status" CFValueInteger
             output <- newNodeRange $ applySingle $ IdTagged id $ CFWriteVariable "output" CFValueString
             main <- build body
-            linkRanges [status, output, main]
+            linkRanges (status NE.:| [output, main])
 
         T_BraceExpansion _ list -> sequentially list
 
@@ -612,8 +681,11 @@ build t = do
             token <- build t
             branches <- mapM (buildBranch end) (hd NE.:| tl)
 
-            let neighbors = zip (NE.toList branches) $ (NE.tail branches ++ [(end, end, undefined, undefined)])
-            let (firstCond, _, _, _) = NE.head branches
+            let branchTargets =
+                    map (\b -> CaseBranchTarget (cbCond b) (cbBody b)) (NE.tail branches)
+                    ++ [CaseBranchTarget end end]
+            let neighbors = zip (NE.toList branches) branchTargets
+            let firstCond = cbCond $ NE.head branches
 
             linkRange start token
             linkRange token firstCond
@@ -632,7 +704,12 @@ build t = do
                     CaseFallThrough -> linkRange bodyNode nextBodyNode
                     CaseContinue -> linkRange bodyNode nextCondNode
                 linkRange condNode nextCondNode
-                return (condNode, bodyNode, nextCondNode, nextBodyNode)
+                return CaseBranch {
+                    cbCond = condNode,
+                    cbBody = bodyNode,
+                    cbNextCond = nextCondNode,
+                    cbNextBody = nextBodyNode
+                }
 
             -- for a | b | c, evaluate each in turn and allow short circuiting
             buildCond _ [] = newStructuralNode
@@ -650,9 +727,9 @@ build t = do
 
                 return $ spanRange altNode nextNode
 
-            linkBranch (cond, body, nextCond, nextBody) (cond2, body2, nextCond2, nextBody2) = do
-                linkRange nextCond cond2
-                linkRange nextBody body2
+            linkBranch branch target = do
+                linkRange (cbNextCond branch) (cbtCond target)
+                linkRange (cbNextBody branch) (cbtBody target)
 
 
         T_Condition id _ _ op -> do
@@ -696,7 +773,7 @@ build t = do
             let offsets = getOffsetReferences str
             vals <- build t
             others <- mapM (\x -> nodeToRange <$> newNode (applySingle $ IdTagged id $ CFReadVariable x)) (indices ++ offsets)
-            deps <- linkRanges (vals:others)
+            deps <- linkRanges (vals NE.:| others)
             read <- nodeToRange <$> newNode (applySingle $ IdTagged id $ CFReadVariable reference)
             totalRead <- linkRange deps read
 
@@ -740,7 +817,7 @@ build t = do
             end <- newStructuralNode
 
             -- Forward edges
-            linkRanges [init, cond, body, inc]
+            linkRanges (init NE.:| [cond, body, inc])
             linkRange cond end
             -- Backward edge
             linkRange inc cond
@@ -750,7 +827,7 @@ build t = do
 
         -- For functions we generate an unlinked subgraph, and mention that in its definition node
         T_Function id _ _ name body -> do
-            range <- local (\c -> c { cfExitTarget = Nothing }) $ do
+            range <- local (\c -> c { cfExitTarget = UnresolvedExitTarget }) $ do
                 entry <- newNodeRange $ CFEntryPoint $ "function " ++ name
                 f <- withFunctionScope $ build body
                 linkRange entry f
@@ -821,7 +898,7 @@ build t = do
 
             mapM_ (linkRange start) leading
             mapM_ (\c -> linkRangeAs CFEFalseFlow c end) leading
-            linkRanges $ [start] ++ last ++ [end]
+            linkRanges (start NE.:| (last ++ [end]))
           where
             buildPipe True [x] = do
                 last <- build x
@@ -908,7 +985,7 @@ build t = do
         linkRange start fork
         -- Add a join from the fork to warn about variable changes
         linkRangeAs CFEFalseFlow fork pid
-        linkRanges [start, pid, status]
+        linkRanges (start NE.:| [pid, status])
 
     forInHelper id name words body = do
         entry <- newStructuralNode
@@ -921,8 +998,8 @@ build t = do
         body <- sequentially body
         exit <- newStructuralNode
         -- Forward edges
-        linkRanges [entry, expansion, assignmentChoice]
-        mapM_ (\t -> linkRanges [assignmentChoice, t, body]) assignments
+        linkRanges (entry NE.:| [expansion, assignmentChoice])
+        mapM_ (\t -> linkRanges (assignmentChoice NE.:| [t, body])) assignments
         linkRange body exit
         linkRange expansion exit
         -- Backward edge
@@ -983,25 +1060,22 @@ handleCommand simpleCmdToken vars args literalCmd = do
     handleExit = do
         exitNode <- reader cfExitTarget
         case exitNode of
-            Just target -> do
+            ResolvedExitTarget target -> do
                 exit <- newNode CFResolvedExit
                 link exit target CFEExit
                 unreachable <- newNode CFUnreachable
                 return $ Range exit unreachable
-            Nothing -> do
+            UnresolvedExitTarget -> do
                 exit <- newNode CFUnresolvedExit
                 unreachable <- newNode CFUnreachable
                 return $ Range exit unreachable
 
     handleReturn = do
-        returnTarget <- reader cfReturnTarget
-        case returnTarget of
-            Nothing -> error $ pleaseReport "missing return target"
-            Just target -> do
-                ret <- newNode CFStructuralNode
-                link ret target CFEFlow
-                unreachable <- newNode CFUnreachable
-                return $ Range ret unreachable
+        target <- reader cfReturnTarget
+        ret <- newNode CFStructuralNode
+        link ret target CFEFlow
+        unreachable <- newNode CFUnreachable
+        return $ Range ret unreachable
 
     handleUnset (_ NE.:| args) = do
         case () of
@@ -1023,16 +1097,16 @@ handleCommand simpleCmdToken vars args literalCmd = do
     variableAssignRegex = mkRegex "^([_a-zA-Z][_a-zA-Z0-9]*)="
 
     handleDeclare (_ NE.:| args) = do
-        isFunc <- asks cfIsFunction
+        scopeCtx <- asks cfScopeContext
         -- This is a bit of a kludge: we don't have great support for things like
         -- 'declare -i x=$x' so do one round with declare x=$x, followed by declare -i x
-        let (evaluated, assignments, added, removed) = mconcat $ map (toEffects isFunc) args
-        before <- sequentially $ evaluated
-        assignments <- newNodeRange $ CFApplyEffects assignments
-        addedProps <- if null added then newStructuralNode else newNodeRange $ CFApplyEffects added
-        removedProps <- if null removed then newStructuralNode else newNodeRange $ CFApplyEffects removed
+        let effects = mconcat $ map (toEffects scopeCtx) args
+        before <- sequentially $ deEvaluated effects
+        assignments <- newNodeRange $ CFApplyEffects $ deAssignments effects
+        addedPropsNode <- if null (deAddedProps effects) then newStructuralNode else newNodeRange $ CFApplyEffects $ deAddedProps effects
+        removedPropsNode <- if null (deRemovedProps effects) then newStructuralNode else newNodeRange $ CFApplyEffects $ deRemovedProps effects
         result <- newNodeRange $ CFSetExitCode (getId simpleCmdToken)
-        linkRanges [before, assignments, addedProps, removedProps, result]
+        linkRanges (before NE.:| [assignments, addedPropsNode, removedPropsNode, result])
       where
         opts = map fst $ getGenericOpts args
         array = "a" `elem` opts || associative
@@ -1044,17 +1118,14 @@ handleCommand simpleCmdToken vars args literalCmd = do
         -- 'readonly' is like 'declare -r', except it doesn't make variables local
         isReadonlyCommand = literalCmd == Just "readonly"
         readonly = "r" `elem` opts || isReadonlyCommand
-        writer isFunc =
-            case () of
-                _ | global -> CFWriteGlobal
-                _ | isFunc && not isReadonlyCommand -> CFWriteLocal
-                _ -> CFWriteVariable
 
-        scope isFunc =
-            case () of
+        targetScope scopeCtx =
+            case scopeCtx of
                 _ | global -> Just GlobalScope
-                _ | isFunc && not isReadonlyCommand -> Just LocalScope
+                FunctionContext | not isReadonlyCommand -> Just LocalScope
                 _ -> Nothing
+
+        writer scopeCtx = writeEffectForScope (targetScope scopeCtx)
 
         addedProps = S.fromList $ concat $ [
             [ CFVPArray | array ],
@@ -1071,41 +1142,41 @@ handleCommand simpleCmdToken vars args literalCmd = do
             [ CFVPExport | 'e' `elem` unsetOptions ]
           ]
 
-        toEffects isFunc (T_Assignment id mode var idx t) =
-            let
-                pre = idx ++ [t]
-                val = [ IdTagged id $ (writer isFunc) var $ CFValueComputed (getId t) $ [ CFStringVariable var | mode == Append ] ++ tokenToParts t ]
-                added = [ IdTagged id $ CFSetProps (scope isFunc) var addedProps | not $ S.null addedProps ]
-                removed = [ IdTagged id $ CFUnsetProps (scope isFunc) var addedProps | not $ S.null removedProps ]
-            in
-                (pre, val, added, removed)
+        toEffects scopeCtx (T_Assignment id mode var idx t) =
+            DeclareEffects {
+                deEvaluated = idx ++ [t],
+                deAssignments = [ IdTagged id $ writer scopeCtx var $ CFValueComputed (getId t) $ [ CFStringVariable var | mode == Append ] ++ tokenToParts t ],
+                deAddedProps = [ IdTagged id $ CFSetProps (targetScope scopeCtx) var addedProps | not $ S.null addedProps ],
+                -- Preserves existing upstream behavior (passes addedProps rather than removedProps)
+                deRemovedProps = [ IdTagged id $ CFUnsetProps (targetScope scopeCtx) var addedProps | not $ S.null removedProps ]
+            }
 
-        toEffects isFunc t =
+        toEffects scopeCtx t =
             let
                 id = getId t
                 pre = [t]
                 literal = getLiteralStringDef "\0" t
                 isKnown = '\0' `notElem` literal
-                match = fmap head $ variableAssignRegex `matchRegex` literal
+                match = listToMaybe =<< variableAssignRegex `matchRegex` literal
                 name = fromMaybe literal match
 
                 asLiteral =
-                    IdTagged id $ (writer isFunc) name $
+                    IdTagged id $ writer scopeCtx name $
                         CFValueComputed (getId t) [ CFStringLiteral $ drop 1 $ dropWhile (/= '=') $ literal ]
                 asUnknown =
-                    IdTagged id $ (writer isFunc) name $
+                    IdTagged id $ writer scopeCtx name $
                         CFValueString
 
-                added = [ IdTagged id $ CFSetProps (scope isFunc) name addedProps ]
-                removed = [ IdTagged id $ CFUnsetProps (scope isFunc) name removedProps ]
+                added = [ IdTagged id $ CFSetProps (targetScope scopeCtx) name addedProps ]
+                removed = [ IdTagged id $ CFUnsetProps (targetScope scopeCtx) name removedProps ]
 
             in
                 case () of
-                    _ | not (isVariableName name) -> (pre, [], [], [])
-                    _ | isJust match && isKnown -> (pre, [asLiteral], added, removed)
-                    _ | isJust match -> (pre, [asUnknown], added, removed)
+                    _ | not (isVariableName name) -> DeclareEffects pre [] [] []
+                    _ | isJust match && isKnown -> DeclareEffects pre [asLiteral] added removed
+                    _ | isJust match -> DeclareEffects pre [asUnknown] added removed
                     -- e.g. declare -i x
-                    _ -> (pre, [], added, removed)
+                    _ -> DeclareEffects pre [] added removed
 
         -- find "ia" from `define +i +a`
         unsetOptions :: String
@@ -1211,7 +1282,7 @@ handleCommand simpleCmdToken vars args literalCmd = do
                     drop <- newNodeRange CFDropPrefixAssignments
                     return [drop]
 
-            linkRanges $ [args] ++ assignments ++ [exe] ++ dropAssignments
+            linkRanges (args NE.:| (assignments ++ [exe] ++ dropAssignments))
 
     regularExpansionWithStatus vars args p = do
         initial <- regularExpansion vars (NE.toList args) p
@@ -1233,14 +1304,9 @@ buildAssignment scope t = do
                     Append -> newNodeRange (applySingle $ IdTagged id $ CFReadVariable var)
                     Assign -> none
                 let valueType = if null indices then f id value else CFValueArray
-                let scoper =
-                                case scope of
-                                    Just PrefixScope -> CFWritePrefix
-                                    Just LocalScope -> CFWriteLocal
-                                    Just GlobalScope -> CFWriteGlobal
-                                    Nothing -> CFWriteVariable
+                let scoper = writeEffectForScope scope
                 write <- newNodeRange $ applySingle $ IdTagged id $ scoper var valueType
-                linkRanges [expand, index, read, write]
+                linkRanges (expand NE.:| [index, read, write])
               where
                 f :: Id -> Token -> CFValue
                 f id t@T_NormalWord {} = CFValueComputed id $ [CFStringVariable var | mode == Append] ++ tokenToParts t

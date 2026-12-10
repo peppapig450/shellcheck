@@ -72,6 +72,7 @@ import Data.Char
 import Data.Graph.Inductive.Graph
 import Data.Graph.Inductive.Query.DFS
 import Data.List hiding (map)
+import qualified Data.List.NonEmpty as NE
 import Data.Maybe
 import Data.STRef
 import Debug.Trace -- STRIP
@@ -125,7 +126,7 @@ internalToExternal s =
         variablesInScope = M.map censor flatVars,
         -- internalState = s, -- For debugging
         exitCodes = fromMaybe S.empty $ sExitCodes s,
-        stateIsReachable = fromMaybe True $ sIsReachable s
+        stateIsReachable = sReachability s == Reachable
     }
   where
     censor s = s {
@@ -133,7 +134,7 @@ internalToExternal s =
             literalValue = Nothing
         }
     }
-    flatVars = M.unions $ map mapStorage [sPrefixValues s, sLocalValues s, sGlobalValues s]
+    flatVars = M.unions $ map vmToMap [sPrefixValues s, sLocalValues s, sGlobalValues s]
 
 -- Conveniently get the state before a token id
 getIncomingState :: CFGAnalysis -> Id -> Maybe ProgramState
@@ -180,29 +181,49 @@ variableMayBeAssignedInteger state var = do
 
 getDataForNode analysis node = M.lookup node $ nodeToData analysis
 
+newtype VersionId = VersionId Integer
+    deriving (Eq, Ord, Show, Generic, NFData)
+
+data StateVersion
+    = Unversioned
+    | EmptyVersion
+    | Versioned !VersionId
+    deriving (Eq, Show, Generic, NFData)
+
+data Reachability = Reachable | Unreachable
+    deriving (Eq, Ord, Show, Generic, NFData)
+
+patchReachability :: Reachability -> Reachability -> Reachability
+patchReachability Reachable Reachable = Reachable
+patchReachability _ _ = Unreachable
+
+mergeReachability :: Reachability -> Reachability -> Reachability
+mergeReachability Unreachable Unreachable = Unreachable
+mergeReachability _ _ = Reachable
+
 -- The current state of data flow at a point in the program, potentially as a diff
 data InternalState = InternalState {
-    sVersion :: Integer,
+    sVersion :: StateVersion,
     sGlobalValues :: VersionedMap String VariableState,
     sLocalValues :: VersionedMap String VariableState,
     sPrefixValues :: VersionedMap String VariableState,
     sFunctionTargets :: VersionedMap String FunctionValue,
     sExitCodes :: Maybe (S.Set Id),
-    sIsReachable :: Maybe Bool
+    sReachability :: Reachability
 } deriving (Show, Generic, NFData)
 
 newInternalState = InternalState {
-    sVersion = 0,
+    sVersion = EmptyVersion,
     sGlobalValues = vmEmpty,
     sLocalValues = vmEmpty,
     sPrefixValues = vmEmpty,
     sFunctionTargets = vmEmpty,
     sExitCodes = Nothing,
-    sIsReachable = Nothing
+    sReachability = Reachable
 }
 
 unreachableState = modified newInternalState {
-    sIsReachable = Just False
+    sReachability = Unreachable
 }
 
 -- The default state we assume we get from the environment
@@ -227,7 +248,22 @@ createEnvironmentState = do
     }
 
 
-modified s = s { sVersion = -1 }
+modified :: InternalState -> InternalState
+modified s = s { sVersion = Unversioned }
+
+scopeMap :: Scope -> InternalState -> VersionedMap String VariableState
+scopeMap scope =
+    case scope of
+        PrefixScope -> sPrefixValues
+        LocalScope -> sLocalValues
+        GlobalScope -> sGlobalValues
+
+insertInScope :: Scope -> String -> VariableState -> InternalState -> InternalState
+insertInScope scope =
+    case scope of
+        PrefixScope -> insertPrefix
+        LocalScope -> insertLocal
+        GlobalScope -> insertGlobal
 
 insertGlobal :: String -> VariableState -> InternalState -> InternalState
 insertGlobal name value state = modified state {
@@ -273,19 +309,29 @@ data StateDependency =
     -- Only variable properties (we need properties but not values for x=1)
     | DepProperties Scope String VariableProperties
     -- Function definition
-    | DepFunction String (S.Set FunctionDefinition)
+    | DepFunction String FunctionValue
     -- Whether invoking the node would result in recursion (i.e., is the function on the stack?)
     | DepIsRecursive Node Bool
     -- The set of commands that could have provided the exit code $?
     | DepExitCodes (S.Set Id)
     deriving (Show, Eq, Ord, Generic, NFData)
 
+-- A known function definition with its CFG entry and exit nodes
+data KnownFunction = KnownFunction {
+    kfName :: String,
+    kfEntry :: Node,
+    kfExit :: Node
+} deriving (Show, Eq, Ord, Generic, NFData)
+
 -- A function definition, or lack thereof
-data FunctionDefinition = FunctionUnknown | FunctionDefinition String Node Node
+data FunctionDefinition = FunctionUnknown | FunctionKnown KnownFunction
     deriving (Show, Eq, Ord, Generic, NFData)
 
 -- The Set of places a command name can point (it's a Set to handle conditionally defined functions)
 type FunctionValue = S.Set FunctionDefinition
+
+data InsertPolicy = OverwriteExisting | PreserveExisting
+    deriving (Eq, Show)
 
 -- Create an InternalState that fulfills the given dependencies
 depsToState :: S.Set StateDependency -> InternalState
@@ -295,25 +341,19 @@ depsToState set = foldl insert newInternalState $ S.toList set
     insert state dep =
         case dep of
             DepFunction name val -> insertFunction name val state
-            DepState scope name val -> insertIn True scope name val state
+            DepState scope name val -> insertIn OverwriteExisting scope name val state
             -- State includes properties and more, so don't overwrite a state with properties
-            DepProperties scope name props -> insertIn False scope name unknownVariableState { variableProperties = props } state
+            DepProperties scope name props -> insertIn PreserveExisting scope name unknownVariableState { variableProperties = props } state
             DepIsRecursive _ _ -> state
             DepExitCodes s -> setExitCodes s state
 
-    insertIn overwrite scope name val state =
-        let
-            (mapToCheck, inserter) =
-                case scope of
-                    PrefixScope -> (sPrefixValues, insertPrefix)
-                    LocalScope -> (sLocalValues, insertLocal)
-                    GlobalScope -> (sGlobalValues, insertGlobal)
-
-            alreadyExists = isJust $ vmLookup name $ mapToCheck state
+    insertIn policy scope name val state =
+        let alreadyExists = isJust $ vmLookup name $ scopeMap scope state
         in
-            if overwrite || not alreadyExists
-            then inserter name val state
-            else state
+            case policy of
+                OverwriteExisting -> insertInScope scope name val state
+                PreserveExisting | not alreadyExists -> insertInScope scope name val state
+                PreserveExisting -> state
 
 unknownFunctionValue = S.singleton FunctionUnknown
 
@@ -392,32 +432,71 @@ mergeNumericalStatus a b =
         (NumericalStatusEmpty, NumericalStatusEmpty) -> NumericalStatusEmpty
         _ -> NumericalStatusUnknown
 
--- A VersionedMap is a Map that keeps an additional integer version to quickly determine if it has changed.
--- * Version -1 means it's unknown (possibly and presumably changed)
--- * Version 0 means it's empty
--- * Version N means it's equal to any other map with Version N (this is required but not enforced)
-data VersionedMap k v = VersionedMap {
-    mapVersion :: Integer,
-    mapStorage :: M.Map k v
-}
+-- A VersionedMap is a Map that keeps an optional VersionId to quickly determine if it has changed.
+-- * VMEmpty is guaranteed empty and equal to any other VMEmpty
+-- * VMUnversioned has no assigned version (possibly modified)
+-- * VMVersioned v m is equal to any other map with the same VersionId v
+data VersionedMap k v
+    = VMEmpty
+    | VMUnversioned !(M.Map k v)
+    | VMVersioned !VersionId !(M.Map k v)
     deriving (Generic, NFData)
+
+vmToMap :: VersionedMap k v -> M.Map k v
+vmToMap VMEmpty = M.empty
+vmToMap (VMUnversioned m) = m
+vmToMap (VMVersioned _ m) = m
 
 -- This makes states more readable but inhibits copy-paste
 instance (Show k, Show v) => Show (VersionedMap k v) where
-    show m = (if mapVersion m >= 0 then "V" ++ show (mapVersion m) else "U") ++ " " ++ show (mapStorage m)
+    show VMEmpty = "V0 fromList []"
+    show (VMUnversioned m) = "U " ++ show m
+    show (VMVersioned (VersionId v) m) = "V" ++ show v ++ " " ++ show m
 
 instance Eq InternalState where
     (==) a b = stateIsQuickEqual a b || stateIsSlowEqual a b
 
 instance (Eq k, Eq v) => Eq (VersionedMap k v) where
-    (==) a b = vmIsQuickEqual a b || mapStorage a == mapStorage b
+    (==) a b = vmIsQuickEqual a b || vmToMap a == vmToMap b
 
 instance (Ord k, Ord v) => Ord (VersionedMap k v) where
     compare a b =
         if vmIsQuickEqual a b
         then EQ
-        else mapStorage a `compare` mapStorage b
+        else vmToMap a `compare` vmToMap b
 
+
+data CacheMode = CacheEnabled | CacheDisabled
+    deriving (Eq, Show)
+
+data CacheEntry = CacheEntry {
+    ceDeps :: S.Set StateDependency,
+    ceEffect :: InternalState
+} deriving (Show, Generic, NFData)
+
+data NodeStatePair a = NodeStatePair {
+    preState :: a,
+    postState :: a
+} deriving (Show, Eq, Generic, NFData)
+
+newtype InvocationPath = InvocationPath (NE.NonEmpty Node)
+    deriving (Eq, Ord, Show, Generic, NFData)
+
+data InvocationResult = InvocationResult {
+    irDeps :: S.Set StateDependency,
+    irStates :: StateMap
+} deriving (Show, Generic, NFData)
+
+data FrameKind
+    = RootFrame
+    | FunctionFrame
+    | SubshellFrame
+    deriving (Eq, Show, Generic, NFData)
+
+data LookupBoundary
+    = SearchAllFrames
+    | StopAtFunctionBoundary
+    deriving (Eq, Show)
 
 -- A context with STRefs manually passed around to function.
 -- This is done because it was dramatically much faster than any RWS type stack
@@ -436,19 +515,19 @@ data Ctx s = Ctx {
     -- An incrementing counter to version maps
     cCounter :: STRef s Integer,
     -- A cache of input state dependencies to output effects
-    cCache :: STRef s (M.Map Node [(S.Set StateDependency, InternalState)]),
+    cCache :: STRef s (M.Map Node [CacheEntry]),
     -- Whether the cache is enabled (see fallbackThreshold)
-    cEnableCache :: STRef s Bool,
+    cEnableCache :: STRef s CacheMode,
     -- The states resulting from data flows per invocation path
-    cInvocations :: STRef s (M.Map [Node] (S.Set StateDependency, M.Map Node (InternalState, InternalState)))
+    cInvocations :: STRef s (M.Map InvocationPath InvocationResult)
 }
 
 -- Whenever a function (or subshell) is invoked, a value like this is pushed onto the stack
 data StackEntry s = StackEntry {
     -- The entry point of this stack entry for the purpose of detecting recursion
     entryPoint :: Node,
-    -- Whether this is a function call (as opposed to a subshell)
-    isFunctionCall :: Bool,
+    -- What kind of execution frame this stack entry represents
+    frameKind :: FrameKind,
     -- The node where this entry point was invoked
     callSite :: Node,
     -- A mutable set of dependencies we fetched from here or higher in the stack
@@ -463,18 +542,18 @@ data StackEntry s = StackEntry {
 patchState :: InternalState -> InternalState -> InternalState
 patchState base diff =
     case () of
-        _ | sVersion diff == 0 -> base
-        _ | sVersion base == 0 -> diff
+        _ | sVersion diff == EmptyVersion -> base
+        _ | sVersion base == EmptyVersion -> diff
         _ | stateIsQuickEqual base diff -> diff
         _ ->
             InternalState {
-                sVersion = -1,
+                sVersion = Unversioned,
                 sGlobalValues = vmPatch (sGlobalValues base) (sGlobalValues diff),
                 sLocalValues = vmPatch (sLocalValues base) (sLocalValues diff),
                 sPrefixValues = vmPatch (sPrefixValues base) (sPrefixValues diff),
                 sFunctionTargets = vmPatch (sFunctionTargets base) (sFunctionTargets diff),
                 sExitCodes = sExitCodes diff `mplus` sExitCodes base,
-                sIsReachable = sIsReachable diff `mplus` sIsReachable base
+                sReachability = patchReachability (sReachability base) (sReachability diff)
             }
 
 patchOutputM ctx diff = do
@@ -507,12 +586,9 @@ mergeState ctx a b = do
 
     merge a b =
         case () of
-            _ | sIsReachable a == Just True && sIsReachable b == Just False
-                    || sIsReachable a == Just False && sIsReachable b == Just True ->
-                error $ pleaseReport "Unexpected merge of reachable and unreachable state"
-            _ | sIsReachable a == Just False && sIsReachable b == Just False ->
+            _ | sReachability a == Unreachable && sReachability b == Unreachable ->
                 return unreachableState
-            _ | sVersion a >= 0 && sVersion b >= 0 && sVersion a == sVersion b -> return a
+            _ | stateIsQuickEqual a b -> return a
             _ -> do
                 globals <- mergeMaps ctx mergeVariableState readGlobal (sGlobalValues a) (sGlobalValues b)
                 locals <- mergeMaps ctx mergeVariableState readVariable (sLocalValues a) (sLocalValues b)
@@ -520,22 +596,22 @@ mergeState ctx a b = do
                 funcs <- mergeMaps ctx S.union readFunction (sFunctionTargets a) (sFunctionTargets b)
                 exitCodes <- mergeMaybes ctx S.union readExitCodes (sExitCodes a) (sExitCodes b)
                 return $ InternalState {
-                    sVersion = -1,
+                    sVersion = Unversioned,
                     sGlobalValues = globals,
                     sLocalValues = locals,
                     sPrefixValues = prefix,
                     sFunctionTargets = funcs,
                     sExitCodes = exitCodes,
-                    sIsReachable = liftM2 (&&) (sIsReachable a) (sIsReachable b)
+                    sReachability = mergeReachability (sReachability a) (sReachability b)
                 }
+
+mergeNonEmptyStates :: forall s. Ctx s -> NE.NonEmpty InternalState -> ST s InternalState
+mergeNonEmptyStates ctx (first NE.:| rest) = foldM (mergeState ctx) first rest
 
 -- Merge a number of states, or return a default if there are no states
 -- (it can't fold from newInternalState because this would be equivalent of adding a new input edge).
 mergeStates :: forall s. Ctx s -> InternalState -> [InternalState] -> ST s InternalState
-mergeStates ctx def list =
-    case list of
-        [] -> return def
-        (first:rest) -> foldM (mergeState ctx) first rest
+mergeStates ctx def list = maybe (return def) (mergeNonEmptyStates ctx) (NE.nonEmpty list)
 
 -- Merge two maps, key by key. If both maps have a key, the 'merger' is used.
 -- If only one has the key, the 'reader' is used to fetch a second, and the two are merged as above.
@@ -550,8 +626,8 @@ mergeMaps ctx merger reader a b =
     if vmIsQuickEqual a b
     then return a
     else do
-        new <- M.fromDistinctAscList <$> reverse <$> f [] (M.toAscList $ mapStorage a) (M.toAscList $ mapStorage b)
-        vmFromMap ctx new
+        new <- M.fromDistinctAscList <$> reverse <$> f [] (M.toAscList $ vmToMap a) (M.toAscList $ vmToMap b)
+        return $ VMUnversioned new
   where
     f l [] [] = return l
     f l [] b = f l b []
@@ -581,36 +657,31 @@ mergeMaybes ctx merger reader a b =
         result <- merger val <$> reader ctx
         return $ Just result
 
-vmFromMap ctx map = return $ VersionedMap {
-    mapVersion = -1,
-    mapStorage = map
-}
-
 -- Give a VersionedMap a version if it does not already have one.
-versionMap ctx map =
-    if mapVersion map >= 0
-    then return map
-    else do
-        v <- nextVersion ctx
-        return map {
-            mapVersion = v
-        }
+versionMap :: Ctx s -> VersionedMap k v -> ST s (VersionedMap k v)
+versionMap _ VMEmpty = return VMEmpty
+versionMap _ m@(VMVersioned {}) = return m
+versionMap ctx (VMUnversioned m) = do
+    v <- nextVersion ctx
+    return $ VMVersioned v m
 
 -- Give an InternalState a version if it does not already have one.
+versionState :: Ctx s -> InternalState -> ST s InternalState
 versionState ctx state =
-    if sVersion state >= 0
-    then return state
-    else do
-        self <- nextVersion ctx
-        ssGlobalValues <- versionMap ctx $ sGlobalValues state
-        ssLocalValues <- versionMap ctx $ sLocalValues state
-        ssFunctionTargets <- versionMap ctx $ sFunctionTargets state
-        return state {
-            sVersion = self,
-            sGlobalValues = ssGlobalValues,
-            sLocalValues = ssLocalValues,
-            sFunctionTargets = ssFunctionTargets
-        }
+    case sVersion state of
+        Unversioned -> do
+            self <- nextVersion ctx
+            ssGlobalValues <- versionMap ctx $ sGlobalValues state
+            ssLocalValues <- versionMap ctx $ sLocalValues state
+            ssFunctionTargets <- versionMap ctx $ sFunctionTargets state
+            return state {
+                sVersion = Versioned self,
+                sGlobalValues = ssGlobalValues,
+                sLocalValues = ssLocalValues,
+                sFunctionTargets = ssFunctionTargets
+            }
+        EmptyVersion -> return state
+        Versioned _ -> return state
 
 -- Like 'not null' but for 2+ elements
 is2plus :: [a] -> Bool
@@ -619,62 +690,54 @@ is2plus l = case l of
     _ -> False
 
 -- Use versions to see if two states are trivially identical
+stateIsQuickEqual :: InternalState -> InternalState -> Bool
 stateIsQuickEqual a b =
-    let
-        va = sVersion a
-        vb = sVersion b
-    in
-        va >= 0 && vb >= 0 && va == vb
+    case (sVersion a, sVersion b) of
+        (EmptyVersion, EmptyVersion) -> True
+        (Versioned va, Versioned vb) -> va == vb
+        _ -> False
 
 -- A manual slow path 'Eq' (it's not derived because it's part of the custom Eq instance)
+stateIsSlowEqual :: InternalState -> InternalState -> Bool
 stateIsSlowEqual a b =
     check sGlobalValues
     && check sLocalValues
     && check sPrefixValues
     && check sFunctionTargets
-    && check sIsReachable
+    && check sReachability
   where
     check f = f a == f b
 
 -- Check if two VersionedMaps are trivially equal
 vmIsQuickEqual :: VersionedMap k v -> VersionedMap k v -> Bool
-vmIsQuickEqual a b =
-    let
-        va = mapVersion a
-        vb = mapVersion b
-    in
-        va >= 0 && vb >= 0 && va == vb
+vmIsQuickEqual VMEmpty VMEmpty = True
+vmIsQuickEqual (VMVersioned va _) (VMVersioned vb _) = va == vb
+vmIsQuickEqual _ _ = False
 
 -- A new, empty VersionedMap
-vmEmpty = VersionedMap {
-    mapVersion = 0,
-    mapStorage = M.empty
-}
+vmEmpty :: VersionedMap k v
+vmEmpty = VMEmpty
 
 -- Map.null for VersionedMaps
 vmNull :: VersionedMap k v -> Bool
-vmNull m = mapVersion m == 0 || (M.null $ mapStorage m)
+vmNull VMEmpty = True
+vmNull m = M.null $ vmToMap m
 
 -- Map.lookup for VersionedMaps
-vmLookup name map = M.lookup name $ mapStorage map
+vmLookup :: Ord k => k -> VersionedMap k v -> Maybe v
+vmLookup name m = M.lookup name $ vmToMap m
 
 -- Map.insert for VersionedMaps
-vmInsert key val map = VersionedMap {
-    mapVersion = -1,
-    mapStorage = M.insert key val $ mapStorage map
-}
+vmInsert :: Ord k => k -> v -> VersionedMap k v -> VersionedMap k v
+vmInsert key val m = VMUnversioned $ M.insert key val $ vmToMap m
 
 -- Overwrite all keys in the first map with values from the second
 vmPatch :: (Ord k) => VersionedMap k v -> VersionedMap k v -> VersionedMap k v
-vmPatch base diff =
-    case () of
-        _ | mapVersion base == 0 -> diff
-        _ | mapVersion diff == 0 -> base
-        _ | vmIsQuickEqual base diff -> diff
-        _ -> VersionedMap {
-            mapVersion = -1,
-            mapStorage = M.union (mapStorage diff) (mapStorage base)
-        }
+vmPatch VMEmpty diff = diff
+vmPatch base VMEmpty = base
+vmPatch base diff
+    | vmIsQuickEqual base diff = diff
+    | otherwise = VMUnversioned $ M.union (vmToMap diff) (vmToMap base)
 
 -- Set a variable. This includes properties. Applies it to the appropriate scope.
 writeVariable :: forall s. Ctx s -> String -> VariableState -> ST s ()
@@ -806,7 +869,7 @@ readExitCodes ctx = lookupStack get dep def ctx ()
 -- then add this value as a StateDependency.
 lookupStack' :: forall s k v.
     -- Whether to stop at function boundaries
-    Bool
+    LookupBoundary
     -- A function that maybe finds a value from a state
     -> (InternalState -> k -> Maybe v)
     -- A function that creates a dependency on what was found
@@ -819,14 +882,14 @@ lookupStack' :: forall s k v.
     -> k
     -- Returning the result
     -> ST s v
-lookupStack' functionOnly get dep def ctx key = do
+lookupStack' boundary get dep def ctx key = do
     top <- readSTRef $ cInput ctx
     case get top key of
         Just v -> return v
         Nothing -> f (cStack ctx)
   where
     f [] = return def
-    f (s:_) | functionOnly && isFunctionCall s = return def
+    f (s:_) | boundary == StopAtFunctionBoundary && frameKind s == FunctionFrame = return def
     f (s:rest) = do
         -- Go up the stack until we find the value, and add
         -- a dependency on each state (including where it was found)
@@ -834,8 +897,8 @@ lookupStack' functionOnly get dep def ctx key = do
         modifySTRef (dependencies s) $ S.insert $ dep key res
         return res
 
-lookupStack = lookupStack' False
-lookupStackUntilFunction = lookupStack' True
+lookupStack = lookupStack' SearchAllFrames
+lookupStackUntilFunction = lookupStack' StopAtFunctionBoundary
 
 -- Like lookupStack but without adding dependencies
 peekStack get def ctx key = do
@@ -879,14 +942,15 @@ fulfillsDependencies ctx entry deps =
             then f rest
             else return False
 
--- Create a brand new Ctx given a Control Flow Graph (CFG)
-newCtx g = do
+-- Create a brand new Ctx given a Control Flow Graph (CFG), initial state, and entry node
+newCtx :: CFGraph -> InternalState -> Node -> ST s (Ctx s)
+newCtx g initialState entryNode = do
     c <- newSTRef 1
-    input <- newSTRef undefined
-    output <- newSTRef undefined
-    node <- newSTRef undefined
+    input <- newSTRef initialState
+    output <- newSTRef initialState
+    node <- newSTRef entryNode
     cache <- newSTRef M.empty
-    enableCache <- newSTRef True
+    enableCache <- newSTRef CacheEnabled
     invocations <- newSTRef M.empty
     return $ Ctx {
         cCounter = c,
@@ -901,28 +965,31 @@ newCtx g = do
     }
 
 -- The next incrementing version for VersionedMaps
+nextVersion :: Ctx s -> ST s VersionId
 nextVersion ctx = do
     let ctr = cCounter ctx
     n <- readSTRef ctr
     writeSTRef ctr $! n+1
-    return n
+    return $ VersionId n
 
 -- Create a new StackEntry
-newStackEntry ctx point isCall = do
+newStackEntry :: Ctx s -> Node -> FrameKind -> ST s (StackEntry s)
+newStackEntry ctx point kind = do
     deps <- newSTRef S.empty
     state <- readSTRef $ cOutput ctx
     callsite <- readSTRef $ cNode ctx
     return $ StackEntry {
         entryPoint = point,
-        isFunctionCall = isCall,
+        frameKind = kind,
         callSite = callsite,
         dependencies = deps,
         stackState = state
     }
 
 -- Call a function with a new stack entry on the stack
-withNewStackFrame ctx node isCall f = do
-    newEntry <- newStackEntry ctx node isCall
+withNewStackFrame :: Ctx s -> Node -> FrameKind -> (Ctx s -> ST s a) -> ST s (a, StackEntry s)
+withNewStackFrame ctx node kind f = do
+    newEntry <- newStackEntry ctx node kind
     newInput <- newSTRef newInternalState
     newOutput <- newSTRef newInternalState
     newNode <- newSTRef node
@@ -993,8 +1060,8 @@ transferSubshell ctx reason entry exit = do
     }
   where
     f entry exit ctx = do
-        (states, frame) <- withNewStackFrame ctx entry False (flip dataflow $ entry)
-        let (_, res) = fromMaybe (error $ pleaseReport "Subshell has no exit") $ M.lookup exit states
+        (states, frame) <- withNewStackFrame ctx entry SubshellFrame (flip dataflow $ entry)
+        let res = postState $ fromMaybe (error $ pleaseReport "Subshell has no exit") $ M.lookup exit states
         deps <- readSTRef $ dependencies frame
         registerFlowResult ctx entry states deps
         return (deps, res)
@@ -1022,24 +1089,28 @@ transferMultiple ctx funcs = do
         readSTRef out
 
 -- Transfer the effects of a single function definition.
+transferFunctionValue :: Ctx s -> FunctionDefinition -> ST s ()
 transferFunctionValue ctx funcVal =
     case funcVal of
         FunctionUnknown -> return ()
-        FunctionDefinition name entry exit -> do
-            isRecursive <- wouldBeRecursive ctx entry
-            if isRecursive
-                then return () -- TODO: Find a better strategy for recursion
-                else runCached ctx entry (f name entry exit)
+        FunctionKnown kf -> transferKnownFunction ctx kf
+
+transferKnownFunction :: Ctx s -> KnownFunction -> ST s ()
+transferKnownFunction ctx (KnownFunction name entry exit) = do
+    isRecursive <- wouldBeRecursive ctx entry
+    if isRecursive
+        then return () -- TODO: Find a better strategy for recursion
+        else runCached ctx entry (f name entry exit)
   where
     f name entry exit ctx = do
-        (states, frame) <- withNewStackFrame ctx entry True (flip dataflow $ entry)
+        (states, frame) <- withNewStackFrame ctx entry FunctionFrame (flip dataflow $ entry)
         deps <- readSTRef $ dependencies frame
         let res =
                 case M.lookup exit states of
-                    Just (input, output) -> do
+                    Just pair ->
                         -- Discard local variables. TODO: track&retain variables declared local in previous scopes?
-                        modified output { sLocalValues = vmEmpty }
-                    Nothing -> do
+                        modified (postState pair) { sLocalValues = vmEmpty }
+                    Nothing ->
                         -- e.g. f() { exit; }
                         unreachableState
         registerFlowResult ctx entry states deps
@@ -1050,6 +1121,7 @@ transferExitCode ctx id = do
 
 -- Register/save the result of a dataflow of a function.
 -- At the end, all the different values from different flows are merged together.
+registerFlowResult :: Ctx s -> Node -> StateMap -> S.Set StateDependency -> ST s ()
 registerFlowResult ctx entry states deps = do
     -- This function is called in the context of a CFExecuteCommand and not its invoked function,
     -- so manually add the current node to the stack.
@@ -1058,8 +1130,8 @@ registerFlowResult ctx entry states deps = do
     -- A unique path to this flow context. The specific value doesn't matter, as long as it's
     -- unique per invocation of the function. This is required so that 'x=1; f; x=2; f' won't
     -- overwrite each other.
-    let path = entry : current : parents
-    modifySTRef (cInvocations ctx) $ M.insert path (deps, states)
+    let path = InvocationPath (entry NE.:| (current : parents))
+    modifySTRef (cInvocations ctx) $ M.insert path (InvocationResult deps states)
 
 
 -- Look up a node in the cache and see if the dependencies of any entries are matched.
@@ -1076,7 +1148,8 @@ runCached ctx node f = do
         Nothing -> do
             logInfo ("Cache failed", node)
             (deps, diff) <- f ctx
-            modifySTRef (cCache ctx) (M.insertWith (\_ old -> (deps, diff):(take cacheEntries old)) node [(deps,diff)])
+            let entry = CacheEntry deps diff
+            modifySTRef (cCache ctx) (M.insertWith (\_ old -> entry:(take cacheEntries old)) node [entry])
             logVerbose ("Recomputed cache for", node, deps)
             -- do { f <- fulfillsDependencies ctx node deps; unless (f) $ traceShowM ("New dependencies FAILED to match", node, deps); }
             patchOutputM ctx diff
@@ -1087,12 +1160,12 @@ getCache ctx node = do
     cache <- readSTRef $ cCache ctx
     enable <- readSTRef $ cEnableCache ctx
     logVerbose ("Cache for", node, "length", length $ M.findWithDefault [] node cache, M.lookup node cache)
-    if enable
-        then f $ M.findWithDefault [] node cache
-        else return Nothing
+    case enable of
+        CacheEnabled -> f $ M.findWithDefault [] node cache
+        CacheDisabled -> return Nothing
   where
     f [] = return Nothing
-    f ((deps, value):rest) = do
+    f (CacheEntry deps value : rest) = do
         match <- fulfillsDependencies ctx node deps
         if match
             then return $ Just value
@@ -1119,38 +1192,10 @@ transferEffect ctx effect =
             updatePrefixValue ctx name val
 
         CFSetProps scope name props ->
-            case scope of
-                Nothing -> do
-                    state <- readVariable ctx name
-                    writeVariable ctx name $ addProperties props state
-                Just GlobalScope -> do
-                    state <- readGlobal ctx name
-                    writeGlobal ctx name $ addProperties props state
-                Just LocalScope -> do
-                    out <- readSTRef (cOutput ctx)
-                    state <- readLocal ctx name
-                    writeLocal ctx name $ addProperties props state
-                Just PrefixScope -> do
-                    -- Prefix values become local
-                    state <- readLocal ctx name
-                    writeLocal ctx name $ addProperties props state
+            modifyScopedVariable ctx scope name (addProperties props)
 
         CFUnsetProps scope name props ->
-            case scope of
-                Nothing -> do
-                    state <- readVariable ctx name
-                    writeVariable ctx name $ removeProperties props state
-                Just GlobalScope -> do
-                    state <- readGlobal ctx name
-                    writeGlobal ctx name $ removeProperties props state
-                Just LocalScope -> do
-                    out <- readSTRef (cOutput ctx)
-                    state <- readLocal ctx name
-                    writeLocal ctx name $ removeProperties props state
-                Just PrefixScope -> do
-                    -- Prefix values become local
-                    state <- readLocal ctx name
-                    writeLocal ctx name $ removeProperties props state
+            modifyScopedVariable ctx scope name (removeProperties props)
 
 
         CFUndefineVariable name -> undefineVariable ctx name
@@ -1160,13 +1205,28 @@ transferEffect ctx effect =
             undefineVariable ctx name
             undefineFunction ctx name
         CFDefineFunction name id entry exit ->
-            writeFunction ctx name $ FunctionDefinition name entry exit
+            writeFunction ctx name $ FunctionKnown $ KnownFunction name entry exit
 
         -- TODO
         CFUndefineNameref name -> undefineVariable ctx name
         CFHintArray name -> return ()
         CFHintDefined name -> return ()
---        _ -> error $ "Unknown effect " ++ show effect
+  where
+    modifyScopedVariable ctx scope name update =
+        case scope of
+            Nothing -> do
+                state <- readVariable ctx name
+                writeVariable ctx name $ update state
+            Just GlobalScope -> do
+                state <- readGlobal ctx name
+                writeGlobal ctx name $ update state
+            Just LocalScope -> do
+                state <- readLocal ctx name
+                writeLocal ctx name $ update state
+            Just PrefixScope -> do
+                -- Prefix values become local
+                state <- readLocal ctx name
+                writeLocal ctx name $ update state
 
 
 -- Transfer the CFG's idea of a value into our VariableState
@@ -1259,7 +1319,7 @@ literalToNumericalStatus str =
   where
     isNumeric = all isDigit
 
-type StateMap = M.Map Node (InternalState, InternalState)
+type StateMap = M.Map Node (NodeStatePair InternalState)
 
 -- Classic, iterative Data Flow Analysis. See Wikipedia for a description of the process.
 dataflow :: forall s. Ctx s -> Node -> ST s StateMap
@@ -1280,7 +1340,7 @@ dataflow ctx entry = do
             -- This should never happen, but has historically been due to caching bugs.
             -- Try disabling the cache and continuing.
             logInfo "DFA is not stabilizing! Disabling cache."
-            writeSTRef (cEnableCache ctx) False
+            writeSTRef (cEnableCache ctx) CacheDisabled
 
         if S.null ps
             then return ()
@@ -1292,14 +1352,14 @@ dataflow ctx entry = do
 
     process states node = do
         stateMap <- readSTRef states
-        let inputs = filter (\c -> sIsReachable c /= Just False) $ mapMaybe (\c -> fmap snd $ M.lookup c stateMap) incoming
+        let inputs = filter (\c -> sReachability c == Reachable) $ mapMaybe (\c -> postState <$> M.lookup c stateMap) incoming
         input <-
             case incoming of
                 [] -> return newInternalState
                 _ ->
-                    case inputs of
-                        [] -> return unreachableState
-                        (x:rest) -> foldM (mergeState ctx) x rest
+                    case NE.nonEmpty inputs of
+                        Nothing -> return unreachableState
+                        Just nonEmptyInputs -> mergeNonEmptyStates ctx nonEmptyInputs
         writeSTRef (cInput ctx) $ input
         writeSTRef (cOutput ctx) $ input
         writeSTRef (cNode ctx) $ node
@@ -1311,11 +1371,11 @@ dataflow ctx entry = do
                 -- Version the state because we split and will probably merge later
                 versionState ctx newOutput
             else return newOutput
-        writeSTRef states $ M.insert node (input, result) stateMap
+        writeSTRef states $ M.insert node (NodeStatePair input result) stateMap
         case M.lookup node stateMap of
             Nothing -> return outgoing
-            Just (oldInput, oldOutput) ->
-                if oldOutput == result
+            Just oldPair ->
+                if postState oldPair == result
                 then return []
                 else return outgoing
       where
@@ -1324,15 +1384,16 @@ dataflow ctx entry = do
         outgoing = map snd outgoingL
         isRegular = ((== CFEFlow) . fst)
 
+runRoot :: Ctx s -> InternalState -> Node -> Node -> ST s InternalState
 runRoot ctx env entry exit = do
     writeSTRef (cInput ctx) $ env
     writeSTRef (cOutput ctx) $ env
     writeSTRef (cNode ctx) $ entry
-    (states, frame) <- withNewStackFrame ctx entry False $ \c -> dataflow c entry
+    (states, frame) <- withNewStackFrame ctx entry RootFrame $ \c -> dataflow c entry
     deps <- readSTRef $ dependencies frame
     registerFlowResult ctx entry states deps
     -- Return the final state, used to invoke functions that were declared but not invoked
-    return $ snd $ fromMaybe (error $ pleaseReport "Missing exit state") $ M.lookup exit states
+    return $ postState $ fromMaybe (error $ pleaseReport "Missing exit state") $ M.lookup exit states
 
 
 analyzeControlFlow :: CFGParameters -> Token -> CFGAnalysis
@@ -1345,13 +1406,13 @@ analyzeControlFlow params t =
   where
     f cfg entry exit = do
         let env = createEnvironmentState
-        ctx <- newCtx $ cfGraph cfg
+        ctx <- newCtx (cfGraph cfg) env entry
         -- Do a dataflow analysis starting on the root node
         exitState <- runRoot ctx env entry exit
 
         -- All nodes we've touched
         invocations <- readSTRef $ cInvocations ctx
-        let invokedNodes = M.fromSet (const ()) $ S.unions $ map (M.keysSet . snd) $ M.elems invocations
+        let invokedNodes = M.fromSet (const ()) $ S.unions $ map (M.keysSet . irStates) $ M.elems invocations
 
         -- Invoke all functions that were declared but not invoked
         -- This is so that we still get warnings for dead code
@@ -1373,11 +1434,11 @@ analyzeControlFlow params t =
         invokedStates <- flattenByNode ctx $ groupByNode $ M.map addDeps invocations
 
         -- Fill in the map with unreachable states for anything we didn't get to
-        let baseStates = M.fromDistinctAscList $ map (\c -> (c, (unreachableState, unreachableState))) $ uncurry enumFromTo $ nodeRange $ cfGraph cfg
+        let baseStates = M.fromDistinctAscList $ map (\c -> (c, NodeStatePair unreachableState unreachableState)) $ uncurry enumFromTo $ nodeRange $ cfGraph cfg
         let allStates = M.union invokedStates baseStates
 
         -- Convert to external states
-        let nodeToData = M.map (\(a,b) -> (internalToExternal a, internalToExternal b)) allStates
+        let nodeToData = M.map (\pair -> (internalToExternal (preState pair), internalToExternal (postState pair))) allStates
 
         return $ nodeToData `deepseq` CFGAnalysis {
             graph = cfGraph cfg,
@@ -1389,50 +1450,52 @@ analyzeControlFlow params t =
 
 
     -- Include the dependencies in the state of each function, e.g. if it depends on `x=foo` then add that.
-    addDeps :: (S.Set StateDependency, M.Map Node (InternalState, InternalState)) -> M.Map Node (InternalState, InternalState)
-    addDeps (deps, m) = let base = depsToState deps in M.map (\(a,b) -> (base `patchState` a, base `patchState` b)) m
+    addDeps :: InvocationResult -> StateMap
+    addDeps (InvocationResult deps m) =
+        let base = depsToState deps
+        in M.map (\pair -> NodeStatePair (base `patchState` preState pair) (base `patchState` postState pair)) m
 
     -- Collect all the states that each node has resulted in.
-    groupByNode :: forall k v. M.Map k (M.Map Node v) -> M.Map Node [v]
-    groupByNode pathMap = M.fromListWith (++) $ map (\(k,v) -> (k,[v])) $ concatMap M.toList $ M.elems pathMap
+    groupByNode :: forall k v. M.Map k (M.Map Node v) -> M.Map Node (NE.NonEmpty v)
+    groupByNode pathMap = M.fromListWith (<>) $ map (\(k,v) -> (k, v NE.:| [])) $ concatMap M.toList $ M.elems pathMap
 
     -- Merge all the pre/post states for each node. This would have been a foldM if Map had one.
+    flattenByNode :: Ctx s -> M.Map Node (NE.NonEmpty (NodeStatePair InternalState)) -> ST s StateMap
     flattenByNode ctx m = M.fromDistinctAscList <$> (mapM (mergePair ctx) $ M.toList m)
 
-    mergeAllStates ctx pairs =
-        let
-            (pres, posts) = unzip pairs
-        in do
-            pre <- mergeStates ctx (error $ pleaseReport "Null node states") pres
-            post <- mergeStates ctx (error $ pleaseReport "Null node states") posts
-            return (pre, post)
+    mergeAllStates :: Ctx s -> NE.NonEmpty (NodeStatePair InternalState) -> ST s (NodeStatePair InternalState)
+    mergeAllStates ctx pairs = do
+        pre <- mergeNonEmptyStates ctx (NE.map preState pairs)
+        post <- mergeNonEmptyStates ctx (NE.map postState pairs)
+        return $ NodeStatePair pre post
 
     mergePair ctx (node, list) = do
         merged <- mergeAllStates ctx list
         return (node, merged)
 
-    -- Get the all the functions defined in an InternalState
-    getFunctionTargets :: InternalState -> M.Map Node FunctionDefinition
+    -- Get all the known functions defined in an InternalState
+    getFunctionTargets :: InternalState -> M.Map Node KnownFunction
     getFunctionTargets state =
         let
-            declaredFuncs = S.unions $ M.elems $ mapStorage $ sFunctionTargets state
+            declaredFuncs = S.unions $ M.elems $ vmToMap $ sFunctionTargets state
             getFunc d =
                 case d of
-                    FunctionDefinition _ entry _ -> Just (entry, d)
-                    _ -> Nothing
+                    FunctionKnown kf -> Just (kfEntry kf, kf)
+                    FunctionUnknown -> Nothing
             funcs = mapMaybe getFunc $ S.toList declaredFuncs
         in
             M.fromList funcs
 
 
+analyzeStragglers :: Ctx s -> InternalState -> M.Map Node KnownFunction -> ST s ()
 analyzeStragglers ctx state stragglers = do
     mapM_ f $ M.elems stragglers
   where
-    f def@(FunctionDefinition name entry exit) = do
+    f kf = do
         writeSTRef (cInput ctx) state
         writeSTRef (cOutput ctx) state
-        writeSTRef (cNode ctx) entry
-        transferFunctionValue ctx def
+        writeSTRef (cNode ctx) (kfEntry kf)
+        transferKnownFunction ctx kf
 
 
 

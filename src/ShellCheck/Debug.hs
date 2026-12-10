@@ -269,6 +269,7 @@ cfgToGraphVizWith nodeLabel graph = concat [
     edgeStyle CFEFlow = "solid"
     edgeStyle CFEExit = "bold"
     edgeStyle CFEFalseFlow = "dotted"
+    edgeStyle CFEErrExit = "dashed"
 
 quoteViz str = "\"" ++ escapeViz str ++ "\""
 escapeViz [] = []
